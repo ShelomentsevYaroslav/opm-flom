@@ -4,12 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>OPM-Synth Studio</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css">
+  <script src="vendor/tailwindcss.js"></script>
+  <script src="vendor/plotly.min.js"></script>
+  <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body class="min-h-screen flex flex-col antialiased">
 
@@ -298,6 +295,7 @@
         <div class="rounded border p-3 flex flex-col" style="background: var(--surface-panel); border-color: var(--border);">
           <div class="flex items-center justify-between mb-2">
             <span class="text-xs font-medium" style="color: var(--text-primary);">3D Структура пласта</span>
+            <span class="text-xs font-mono" style="color: var(--text-muted);" id="mesh3d-stats-label">Модель: - | min: - | max: -</span>
           </div>
           <div id="plot-3d-reservoir" class="w-full h-[520px] rounded border" style="background: var(--surface); border-color: var(--border);"></div>
         </div>
@@ -356,6 +354,6 @@
 
   </div>
 
-  <script src="app.js"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>

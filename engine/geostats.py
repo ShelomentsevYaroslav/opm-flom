@@ -104,9 +104,13 @@ class GeostatisticalEngine:
 
         base_std = float(base_array.std())
         base_mean = float(base_array.mean())
+        scale_ref = base_std if base_std > 1e-5 else max(abs(base_mean), 0.05)
 
-        # Scale perturbation proportional to property standard deviation
-        perturbation = grf * (base_std * perturbation_fraction if base_std > 0 else base_mean * perturbation_fraction)
+        # Scale 3D perturbation strongly enough to create distinct geological realizations
+        # across the [0.05 .. 0.60] slider range, plus slight model-level mean variation
+        rng = np.random.default_rng(seed + 101 if seed is not None else None)
+        mean_shift = rng.normal(0.0, scale_ref * perturbation_fraction * 0.25)
+        perturbation = grf * (scale_ref * perturbation_fraction * 2.2) + mean_shift
         synth = base_array + perturbation
 
         # Enforce physical bounds

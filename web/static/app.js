@@ -452,6 +452,15 @@ async function render3DMesh() {
     const res = await fetch(url);
     const data = await res.json();
 
+    const vals = data.values || [];
+    const minVal = vals.length ? Math.min(...vals) : 0;
+    const maxVal = vals.length ? Math.max(...vals) : 1;
+    const statsEl = document.getElementById("mesh3d-stats-label");
+    if (statsEl) {
+      const mLabel = (STATE.activeEnsemble && STATE.activeModel) ? STATE.activeModel : "EX1 (База)";
+      statsEl.innerText = `${mLabel} · ${STATE.activeProperty} · min: ${minVal.toFixed(3)} | max: ${maxVal.toFixed(3)}`;
+    }
+
     const plotData = [{
       type: "scatter3d",
       mode: "markers",
@@ -459,17 +468,19 @@ async function render3DMesh() {
       y: data.y,
       z: data.z,
       marker: {
-        size: 4,
-        color: data.values,
+        size: 6.5,
+        symbol: "square",
+        color: vals,
         colorscale: "Viridis",
-        opacity: 0.85,
-        colorbar: { len: 0.6, thickness: 8, tickfont: { color: "#71717a" } }
+        opacity: 0.92,
+        colorbar: { len: 0.65, thickness: 10, tickfont: { color: "#71717a" } }
       }
     }];
 
     const dark = isDarkMode();
     const layout = {
       paper_bgcolor: "rgba(0,0,0,0)",
+      uirevision: "mesh3d",
       scene: {
         xaxis: { title: "X", gridcolor: dark ? "#18181c" : "#e4e4e7", backgroundcolor: "rgba(0,0,0,0)" },
         yaxis: { title: "Y", gridcolor: dark ? "#18181c" : "#e4e4e7", backgroundcolor: "rgba(0,0,0,0)" },
