@@ -5,9 +5,11 @@ validation diagnostics, file inspection, and text file export (ZIP / .DATA / .IN
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 import io
 import json
 from pathlib import Path
+import shutil
 import threading
 from typing import Dict, List, Optional
 import zipfile
@@ -16,7 +18,7 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import numpy as np
 import pandas as pd
 
@@ -27,18 +29,9 @@ from engine.proxy_flow import ReservoirProxySimulator
 from engine.validator import ReservoirValidator
 from generator import SyntheticDataGenerator
 
-app = FastAPI(title="OPM-Synth Studio API", version="1.1.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # Global State
 BASE_DIR = Path(__file__).resolve().parent.parent
+OUTPUT_DIR = BASE_DIR / "output"
 primary_deck = BASE_DIR / "data" / "baseline_deck" / "HEAD_OF_MODEL_1.DATA"
 fallback_deck = BASE_DIR / "Материалы для работы" / "HEAD_OF_MODEL_1.DATA"
 BASE_MODEL_PATH = primary_deck if primary_deck.is_file() else fallback_deck
@@ -48,6 +41,71 @@ try:
     generator_instance = SyntheticDataGenerator(base_model_path=BASE_MODEL_PATH)
 except Exception as e:
     print(f"Warning initializing base model: {e}")
+
+
+def _ensure_initial_ensemble() -> None:
+    """Seeds an initial 3-model demo ensemble if output/ has no valid runs (e.g. fresh cloud deploy)."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    has_any = any(d.is_dir() and (d / "manifest.json").is_file() for d in OUTPUT_DIR.iterdir())
+    if not has_any and generator_instance is not None:
+        try:
+            generator_instance.generate_ensemble(
+                n_models=3,
+                rx=4.0,
+                ry=4.0,
+                rz=2.5,
+                perturbation_fraction=0.25,
+                corr_factor=0.90,
+                aniso_z=0.20,
+                run_simulation=True,
+                sim_engine="proxy",
+                base_seed=42,
+                output_dir=OUTPUT_DIR / "ensemble_demo"
+            )
+        except Exception as e:
+            print(f"Warning seeding initial ensemble: {e}")
+
+
+def _cleanup_old_ensembles(max_keep: int = 15) -> None:
+    """Keeps the newest ensembles on disk so cloud storage remains bounded."""
+    if not OUTPUT_DIR.is_dir():
+        return
+    dirs = sorted(
+        [d for d in OUTPUT_DIR.iterdir() if d.is_dir() and d.name.startswith("ensemble_") and (d / "manifest.json").is_file()],
+        key=lambda d: d.stat().st_mtime,
+        reverse=True
+    )
+    for old_dir in dirs[max_keep:]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _safe_path(base: Path, *parts: str) -> Path:
+    """Resolves a path strictly within `base`, raising 400 on traversal attempts."""
+    base_resolved = base.resolve()
+    target = base_resolved
+    for part in parts:
+        target = target / part.replace("\\", "/")
+    target_resolved = target.resolve()
+    if not target_resolved.is_relative_to(base_resolved):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    return target_resolved
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _ensure_initial_ensemble()
+    yield
+
+
+app = FastAPI(title="OPM-Synth Studio API", version="1.1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 generation_status = {
     "is_running": False,
@@ -59,17 +117,23 @@ generation_status = {
 
 
 class GenerateRequest(BaseModel):
-    n_models: int = 5
-    rx: float = 4.0
-    ry: float = 4.0
-    rz: float = 2.5
+    n_models: int = Field(default=5, ge=1, le=50)
+    rx: float = Field(default=4.0, ge=0.5, le=15.0)
+    ry: float = Field(default=4.0, ge=0.5, le=15.0)
+    rz: float = Field(default=2.5, ge=0.5, le=10.0)
     variogram_type: str = "exponential"
-    perturbation_fraction: float = 0.25
-    corr_factor: float = 0.90
-    aniso_z: float = 0.20
+    perturbation_fraction: float = Field(default=0.25, ge=0.01, le=0.80)
+    corr_factor: float = Field(default=0.90, ge=0.10, le=0.99)
+    aniso_z: float = Field(default=0.20, ge=0.005, le=1.0)
     run_simulation: bool = True
     sim_engine: str = "proxy"
     base_seed: int = 42
+
+
+@app.get("/health")
+def health_check():
+    """Health check endpoint for cloud hosting and reverse proxies."""
+    return {"status": "ok", "base_model_loaded": generator_instance is not None}
 
 
 @app.get("/api/system")
@@ -461,18 +525,13 @@ def get_file_content(ensemble_id: str, model_id: str, rel_path: str):
     Returns raw text content of a generated text file (.DATA, .INC, .CSV, etc.)
     with line numbers for web-based code viewer.
     """
-    ens_dir = BASE_DIR / "output" / ensemble_id
-    model_dir = ens_dir / model_id
+    ens_dir = _safe_path(OUTPUT_DIR, ensemble_id)
+    model_dir = _safe_path(ens_dir, model_id)
 
-    # Security check: prevent directory traversal
-    norm_rel = Path(rel_path.replace("\\", "/"))
-    if ".." in str(norm_rel):
-        raise HTTPException(status_code=400, detail="Invalid path")
-
-    # Check model dir first, then ensemble dir
-    target_file = (model_dir / norm_rel).resolve()
+    # Check model dir first, then ensemble dir (strictly within ens_dir)
+    target_file = _safe_path(model_dir, rel_path)
     if not target_file.is_file():
-        target_file = (ens_dir / norm_rel).resolve()
+        target_file = _safe_path(ens_dir, rel_path)
         if not target_file.is_file():
             raise HTTPException(status_code=404, detail="File not found")
 
@@ -494,11 +553,11 @@ def export_ensemble_zip(ensemble_id: str, model_id: Optional[str] = None):
     Streams a full .ZIP archive with all generated text files (.DATA, .INC, .CSV, .JSON).
     If model_id is specified, archives only that model; otherwise archives the entire ensemble.
     """
-    ens_dir = BASE_DIR / "output" / ensemble_id
+    ens_dir = _safe_path(OUTPUT_DIR, ensemble_id)
     if not ens_dir.is_dir():
         raise HTTPException(status_code=404, detail="Ensemble not found")
 
-    target_path = ens_dir / model_id if model_id else ens_dir
+    target_path = _safe_path(ens_dir, model_id) if model_id else ens_dir
     if not target_path.is_dir():
         raise HTTPException(status_code=404, detail="Target model or ensemble directory not found")
     archive_name = f"{model_id or ensemble_id}.zip"
@@ -521,11 +580,11 @@ def export_ensemble_zip(ensemble_id: str, model_id: Optional[str] = None):
 @app.get("/api/download-single-file")
 def download_single_file(ensemble_id: str, model_id: str, rel_path: str):
     """Directly downloads a single text file (.DATA or .INC)."""
-    ens_dir = BASE_DIR / "output" / ensemble_id
-    model_dir = ens_dir / model_id
-    target_file = (model_dir / rel_path).resolve()
+    ens_dir = _safe_path(OUTPUT_DIR, ensemble_id)
+    model_dir = _safe_path(ens_dir, model_id)
+    target_file = _safe_path(model_dir, rel_path)
     if not target_file.is_file():
-        target_file = (ens_dir / rel_path).resolve()
+        target_file = _safe_path(ens_dir, rel_path)
         if not target_file.is_file():
             raise HTTPException(status_code=404, detail="File not found")
 
@@ -563,9 +622,10 @@ def _run_batch_task(req: GenerateRequest):
             run_simulation=req.run_simulation,
             sim_engine=req.sim_engine,
             base_seed=req.base_seed,
-            output_dir=BASE_DIR / "output" / f"ensemble_{__import__('datetime').datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            output_dir=OUTPUT_DIR / f"ensemble_{__import__('datetime').datetime.now().strftime('%Y%m%d_%H%M%S')}",
             progress_callback=progress
         )
+        _cleanup_old_ensembles(max_keep=15)
         generation_status["last_result"] = res
         generation_status["message"] = "Completed successfully!"
     except Exception as e:

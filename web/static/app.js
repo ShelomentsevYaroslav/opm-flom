@@ -145,17 +145,17 @@ function initUIEventListeners() {
   // Export buttons
   document.getElementById("btn-export-zip-top").addEventListener("click", () => {
     if (!STATE.activeEnsemble) return;
-    window.location.href = `/api/export-zip?ensemble_id=${STATE.activeEnsemble}`;
+    window.location.href = `api/export-zip?ensemble_id=${STATE.activeEnsemble}`;
   });
 
   document.getElementById("btn-download-active-model-zip").addEventListener("click", () => {
     if (!STATE.activeEnsemble || !STATE.activeModel) return;
-    window.location.href = `/api/export-zip?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}`;
+    window.location.href = `api/export-zip?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}`;
   });
 
   document.getElementById("btn-download-single-file").addEventListener("click", () => {
     if (!STATE.activeEnsemble || !STATE.activeModel || !STATE.activeFileRelPath) return;
-    window.location.href = `/api/download-single-file?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}&rel_path=${encodeURIComponent(STATE.activeFileRelPath)}`;
+    window.location.href = `api/download-single-file?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}&rel_path=${encodeURIComponent(STATE.activeFileRelPath)}`;
   });
 
   // Copy code button
@@ -204,7 +204,7 @@ function setSlider(sliderId, textId, val, textVal) {
 
 async function loadSystemStatus() {
   try {
-    const res = await fetch("/api/system");
+    const res = await fetch("api/system");
     const data = await res.json();
     STATE.system = data;
 
@@ -224,7 +224,7 @@ async function loadSystemStatus() {
 
 async function loadEnsemblesList() {
   try {
-    const res = await fetch("/api/ensembles");
+    const res = await fetch("api/ensembles");
     const ensembles = await res.json();
     STATE.ensembles = ensembles;
 
@@ -254,7 +254,7 @@ async function loadEnsemblesList() {
 async function loadEnsembleModels(ensembleId) {
   if (!ensembleId) return;
   try {
-    const res = await fetch(`/api/ensemble-details?ensemble_id=${ensembleId}`);
+    const res = await fetch(`api/ensemble-details?ensemble_id=${ensembleId}`);
     const data = await res.json();
 
     const modelSelect = document.getElementById("active-model-select");
@@ -288,7 +288,7 @@ async function loadEnsembleModels(ensembleId) {
 async function loadModelFilesList() {
   if (!STATE.activeEnsemble || !STATE.activeModel) return;
   try {
-    const res = await fetch(`/api/file-list?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}`);
+    const res = await fetch(`api/file-list?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}`);
     const files = await res.json();
     STATE.filesList = files;
 
@@ -358,7 +358,7 @@ async function loadFileContent() {
   if (!STATE.activeEnsemble || !STATE.activeModel || !STATE.activeFileRelPath) return;
   try {
     const res = await fetch(
-      `/api/file-content?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}&rel_path=${encodeURIComponent(STATE.activeFileRelPath)}`
+      `api/file-content?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}&rel_path=${encodeURIComponent(STATE.activeFileRelPath)}`
     );
     const data = await res.json();
 
@@ -387,7 +387,7 @@ async function renderReservoirViews() {
 
 async function renderBaseHeatmap() {
   try {
-    const res = await fetch(`/api/base-slice?property_name=${STATE.activeProperty}&layer_k=${STATE.activeLayer}`);
+    const res = await fetch(`api/base-slice?property_name=${STATE.activeProperty}&layer_k=${STATE.activeLayer}`);
     const data = await res.json();
 
     document.getElementById("base-stats-label").innerText = `min: ${data.min.toFixed(3)} | max: ${data.max.toFixed(3)}`;
@@ -417,7 +417,7 @@ async function renderSynthHeatmap() {
   if (!STATE.activeEnsemble || !STATE.activeModel) return;
   try {
     const res = await fetch(
-      `/api/model-slice?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}&property_name=${STATE.activeProperty}&layer_k=${STATE.activeLayer}`
+      `api/model-slice?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}&property_name=${STATE.activeProperty}&layer_k=${STATE.activeLayer}`
     );
     const data = await res.json();
 
@@ -447,8 +447,8 @@ async function renderSynthHeatmap() {
 async function render3DMesh() {
   try {
     const url = (STATE.activeEnsemble && STATE.activeModel)
-      ? `/api/model-3d?ensemble_id=${encodeURIComponent(STATE.activeEnsemble)}&model_id=${encodeURIComponent(STATE.activeModel)}&property_name=${STATE.activeProperty}`
-      : `/api/base-3d?property_name=${STATE.activeProperty}`;
+      ? `api/model-3d?ensemble_id=${encodeURIComponent(STATE.activeEnsemble)}&model_id=${encodeURIComponent(STATE.activeModel)}&property_name=${STATE.activeProperty}`
+      : `api/base-3d?property_name=${STATE.activeProperty}`;
     const res = await fetch(url);
     const data = await res.json();
 
@@ -498,7 +498,7 @@ async function render3DMesh() {
 
 async function renderQcDiagnostic() {
   try {
-    const url = `/api/qc-diagnostic?ensemble_id=${STATE.activeEnsemble || ""}&model_id=${STATE.activeModel || ""}`;
+    const url = `api/qc-diagnostic?ensemble_id=${STATE.activeEnsemble || ""}&model_id=${STATE.activeModel || ""}`;
     const res = await fetch(url);
     const data = await res.json();
 
@@ -584,7 +584,7 @@ async function renderFlowCurves() {
   if (!STATE.activeEnsemble) return;
   try {
     const res = await fetch(
-      `/api/flow-curves?ensemble_id=${encodeURIComponent(STATE.activeEnsemble)}&model_id=${encodeURIComponent(STATE.activeModel || "")}`
+      `api/flow-curves?ensemble_id=${encodeURIComponent(STATE.activeEnsemble)}&model_id=${encodeURIComponent(STATE.activeModel || "")}`
     );
     const data = await res.json();
     const dark = isDarkMode();
@@ -700,7 +700,7 @@ async function startBatchGeneration() {
   };
 
   try {
-    const res = await fetch("/api/generate", {
+    const res = await fetch("api/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
@@ -710,7 +710,7 @@ async function startBatchGeneration() {
 
     const timer = setInterval(async () => {
       try {
-        const sRes = await fetch("/api/generation-status");
+        const sRes = await fetch("api/generation-status");
         const status = await sRes.json();
 
         progressMsg.innerText = status.message;

@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.git/
+output/ensemble_*
+output/*.npz
+screenshots/
+Материалы для работы/
+*.mp4
+*.gif
+*.jpg
+*.png
+.vscode/
+.idea/

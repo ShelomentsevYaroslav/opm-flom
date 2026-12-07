@@ -25,8 +25,10 @@ def find_free_port(start_port: int = 8000) -> int:
 
 def main():
     parser = argparse.ArgumentParser(description="OPM-Synth Studio: Synthetic Reservoir Data Platform")
-    parser.add_argument("--host", default="127.0.0.1", help="Host interface to bind")
-    parser.add_argument("--port", type=int, default=None, help="Port to bind (default: auto-detected from 8000)")
+    default_host = "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1"
+    parser.add_argument("--host", default=default_host, help="Host interface to bind")
+    parser.add_argument("--port", type=int, default=None, help="Port to bind (default: $PORT or auto-detected from 8000)")
+    parser.add_argument("--root-path", default=os.environ.get("ROOT_PATH", ""), help="ASGI root_path when hosted under a subpath")
     parser.add_argument("--no-browser", action="store_true", help="Do not automatically open default browser")
     parser.add_argument("--cli", action="store_true", help="Run batch generation in CLI mode")
     parser.add_argument("--n-models", type=int, default=5, help="Number of synthetic models for CLI mode")
@@ -47,7 +49,8 @@ def main():
         print("=" * 60)
         return
 
-    port = args.port or find_free_port(8000)
+    env_port = os.environ.get("PORT")
+    port = args.port or (int(env_port) if env_port else find_free_port(8000))
     url = f"http://{args.host}:{port}"
 
     print("=" * 65)
@@ -59,13 +62,21 @@ def main():
     print("  Для остановки сервера нажмите Ctrl + C")
     print("=" * 65)
 
-    if not args.no_browser:
+    if not args.no_browser and not env_port:
         try:
             webbrowser.open(url)
         except Exception:
             pass
 
-    uvicorn.run("web.app:app", host=args.host, port=port, log_level="info")
+    uvicorn.run(
+        "web.app:app",
+        host=args.host,
+        port=port,
+        root_path=args.root_path,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+        log_level="info"
+    )
 
 
 if __name__ == "__main__":

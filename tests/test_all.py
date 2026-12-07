@@ -109,11 +109,15 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
         from web.app import app
 
         client = TestClient(app)
+        self.assertEqual(client.get("/health").status_code, 200)
         self.assertEqual(client.get("/favicon.ico").status_code, 204)
         sys_resp = client.get("/api/system")
         self.assertEqual(sys_resp.status_code, 200)
         self.assertTrue(sys_resp.json()["base_model"]["loaded"])
         self.assertEqual(client.get("/api/base-3d?property_name=PORO").status_code, 200)
+        # Path traversal protection & generation bounds
+        self.assertEqual(client.get("/api/file-content?ensemble_id=..&model_id=SYNTH_001&rel_path=x").status_code, 400)
+        self.assertEqual(client.post("/api/generate", json={"n_models": 999}).status_code, 422)
 
 
 if __name__ == "__main__":
