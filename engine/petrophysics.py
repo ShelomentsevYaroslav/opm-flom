@@ -79,8 +79,7 @@ class PetrophysicsEngine:
         """
         Co-simulates PERMX, PERMY, PERMZ, and NTG conditioned on synthetic PORO.
         """
-        if seed is not None:
-            np.random.seed(seed)
+        rng = np.random.default_rng(seed)
 
         calib = calibration or {
             "slope": 6.0,
@@ -108,26 +107,26 @@ class PetrophysicsEngine:
         signal_std = max(1e-4, float(np.std(mean_log_k)))
         r_clamped = float(np.clip(corr_factor, 0.10, 0.999))
         scatter_std = signal_std * np.sqrt(1.0 - r_clamped ** 2) / r_clamped
-        noise_k = np.random.normal(0.0, scatter_std, size=shape)
+        noise_k = rng.normal(0.0, scatter_std, size=shape)
 
         log_kx = mean_log_k + noise_k
         permx = 10.0 ** log_kx
         permx = np.clip(permx, min_perm, max_perm)
 
         # 2. Horizontal permeability PERMY (with mild random variance)
-        noise_y = np.random.normal(0.0, 0.05, size=shape)
+        noise_y = rng.normal(0.0, 0.05, size=shape)
         permy = permx * aniso_y * np.exp(noise_y)
         permy = np.clip(permy, min_perm, max_perm)
 
         # 3. Vertical permeability PERMZ (Kz/Kh anisotropy with geological layering)
-        noise_z = np.random.normal(0.0, 0.08, size=shape)
+        noise_z = rng.normal(0.0, 0.08, size=shape)
         permz = permx * ratio_z * np.exp(noise_z)
         permz = np.clip(permz, min_perm * 0.1, max_perm)
 
         # 4. Net-to-Gross (NTG)
         # NTG is higher for higher porosity, bounded in [0.05, 1.0]
         poro_norm = (synthetic_poro - synthetic_poro.min()) / (synthetic_poro.max() - synthetic_poro.min() + 1e-6)
-        ntg = np.clip(0.3 + 0.65 * poro_norm + np.random.normal(0.0, 0.03, size=shape), 0.05, 1.0)
+        ntg = np.clip(0.3 + 0.65 * poro_norm + rng.normal(0.0, 0.03, size=shape), 0.05, 1.0)
 
         return {
             "PORO": synthetic_poro,

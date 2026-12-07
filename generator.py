@@ -4,13 +4,14 @@ Coordinates geostatistics, petrophysical co-simulation, Eclipse deck output,
 hydrodynamic simulations, and ML dataset packaging.
 """
 
+import csv
 from datetime import datetime
 import json
 from pathlib import Path
 import shutil
 from typing import Callable, Dict, List, Optional, Union
+import uuid
 import numpy as np
-import pandas as pd
 
 from engine.deck_io import DeckParser
 from engine.geostats import GeostatisticalEngine
@@ -56,8 +57,12 @@ class SyntheticDataGenerator:
         """
         Generates N synthetic reservoir realizations with dynamic simulation and ML packaging.
         """
+        if sim_engine not in {"proxy", "opm"}:
+            raise ValueError(f"Unsupported sim_engine: {sim_engine}")
+
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        target_dir = Path(output_dir or f"output/ensemble_{timestamp}").resolve()
+        unique_id = uuid.uuid4().hex[:6]
+        target_dir = Path(output_dir or f"output/ensemble_{timestamp}_{unique_id}").resolve()
         target_dir.mkdir(parents=True, exist_ok=True)
 
         dimens = self.base_model["dimens"]  # (Nx, Ny, Nz)
@@ -66,8 +71,8 @@ class SyntheticDataGenerator:
         if base_poro is None:
             base_poro = np.full((nz, ny, nx), 0.18)
 
-        # Simulator instance
-        proxy_sim = ReservoirProxySimulator(dimens=dimens) if sim_engine == "proxy" else None
+        # Always keep proxy simulator available (also used as fallback if OPM Flow is unavailable)
+        proxy_sim = ReservoirProxySimulator(dimens=dimens)
 
         ensemble_meta = {
             "created_at": datetime.now().isoformat(),
@@ -157,17 +162,19 @@ class SyntheticDataGenerator:
 
             # 5. Hydrodynamic Simulation
             sim_results = None
+            actual_engine = sim_engine
             if run_simulation:
                 if sim_engine == "opm":
                     opm_res = OpmFlowRunner.run_flow_simulation(master_data_file, output_dir=model_dir)
                     if not opm_res["success"]:
-                        # Fallback to proxy if OPM Flow is not installed
+                        actual_engine = "proxy"
                         sim_results = proxy_sim.simulate(
                             synth_props["PORO"], synth_props["PERMX"], synth_props["PERMY"], synth_props["PERMZ"]
                         )
                     else:
                         sim_results = {"engine": "opm", "details": opm_res}
                 else:
+                    actual_engine = "proxy"
                     sim_results = proxy_sim.simulate(
                         synth_props["PORO"], synth_props["PERMX"], synth_props["PERMY"], synth_props["PERMZ"]
                     )
@@ -198,16 +205,16 @@ class SyntheticDataGenerator:
                         "mean_permx": round(float(np.mean(synth_props["PERMX"])), 2)
                     })
 
-            # Record model metadata
+            # Record model metadata (store relative identifiers, never expose server filesystem paths)
             ensemble_meta["models"].append({
                 "model_id": model_id,
                 "seed": seed,
-                "dir": str(model_dir),
-                "data_file": str(master_data_file),
+                "dir": model_id,
+                "data_file": f"{model_id}.DATA",
                 "qc": qc_report,
                 "simulation": {
                     "completed": sim_results is not None,
-                    "engine": sim_engine
+                    "engine": actual_engine
                 }
             })
 
@@ -227,8 +234,11 @@ class SyntheticDataGenerator:
 
         csv_path = target_dir / "summary_production_curves.csv"
         if csv_rows:
-            df = pd.DataFrame(csv_rows)
-            df.to_csv(csv_path, index=False)
+            fieldnames = list(csv_rows[0].keys())
+            with csv_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(csv_rows)
 
         # Save Manifest JSON
         manifest_path = target_dir / "manifest.json"

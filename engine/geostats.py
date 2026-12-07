@@ -28,8 +28,7 @@ class GeostatisticalEngine:
         Generates a 3D stationary Gaussian Random Field using 3D Spectral FFT.
         Output is standardized to mean=0.0, std=1.0 with shape (Nz, Ny, Nx).
         """
-        if seed is not None:
-            np.random.seed(seed)
+        rng = np.random.default_rng(seed)
 
         nz, ny, nx = shape
 
@@ -59,8 +58,8 @@ class GeostatisticalEngine:
         amplitude = np.sqrt(power_spectrum)
 
         # Generate complex Gaussian white noise in frequency domain
-        white_noise_real = np.random.normal(0.0, 1.0, size=shape)
-        white_noise_imag = np.random.normal(0.0, 1.0, size=shape)
+        white_noise_real = rng.normal(0.0, 1.0, size=shape)
+        white_noise_imag = rng.normal(0.0, 1.0, size=shape)
         white_noise = white_noise_real + 1j * white_noise_imag
 
         # Filter noise in Fourier space

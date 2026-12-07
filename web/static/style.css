@@ -90,7 +90,13 @@ body {
 .segmented-tab {
   color: var(--tab-text);
   border-radius: 5px;
+  white-space: nowrap;
   transition: color 120ms ease-out, background-color 120ms ease-out;
+}
+button:disabled,
+input[type="range"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 .segmented-tab:hover {
   color: var(--text-primary);

@@ -108,16 +108,74 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
         from fastapi.testclient import TestClient
         from web.app import app
 
-        client = TestClient(app)
-        self.assertEqual(client.get("/health").status_code, 200)
-        self.assertEqual(client.get("/favicon.ico").status_code, 204)
-        sys_resp = client.get("/api/system")
-        self.assertEqual(sys_resp.status_code, 200)
-        self.assertTrue(sys_resp.json()["base_model"]["loaded"])
-        self.assertEqual(client.get("/api/base-3d?property_name=PORO").status_code, 200)
-        # Path traversal protection & generation bounds
-        self.assertEqual(client.get("/api/file-content?ensemble_id=..&model_id=SYNTH_001&rel_path=x").status_code, 400)
-        self.assertEqual(client.post("/api/generate", json={"n_models": 999}).status_code, 422)
+        with TestClient(app) as client:
+            # 1. Docs hidden by default
+            self.assertEqual(client.get("/docs").status_code, 404)
+            self.assertEqual(client.get("/redoc").status_code, 404)
+            self.assertEqual(client.get("/openapi.json").status_code, 404)
+
+            # 2. Health, security headers, and safe system info
+            h = client.get("/health")
+            self.assertEqual(h.status_code, 200)
+            self.assertEqual(h.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(h.headers.get("x-frame-options"), "DENY")
+            self.assertEqual(client.get("/favicon.ico").status_code, 204)
+
+            sys_resp = client.get("/api/system")
+            self.assertEqual(sys_resp.status_code, 200)
+            sys_json = sys_resp.json()
+            self.assertTrue(sys_json["base_model"]["loaded"])
+            self.assertNotIn("path", sys_json["opm_flow"])
+
+            # 3. No host path leakage in ensembles list
+            ens_list = client.get("/api/ensembles").json()
+            self.assertGreater(len(ens_list), 0)
+            for item in ens_list:
+                self.assertNotIn("path", item)
+
+            # 4. Path traversal & identifier validation across all read endpoints
+            bad_ids = ["..", ".", "../etc", "a/b", "C:/Windows"]
+            for bad in bad_ids:
+                self.assertEqual(client.get(f"/api/ensemble-details?ensemble_id={bad}").status_code, 400)
+                self.assertEqual(client.get(f"/api/model-slice?ensemble_id={bad}&model_id=SYNTH_001").status_code, 400)
+                self.assertEqual(client.get(f"/api/model-3d?ensemble_id={bad}&model_id=SYNTH_001").status_code, 400)
+                self.assertEqual(client.get(f"/api/flow-curves?ensemble_id={bad}&model_id=SYNTH_001").status_code, 400)
+                self.assertEqual(client.get(f"/api/qc-diagnostic?ensemble_id={bad}&model_id=SYNTH_001").status_code, 400)
+                self.assertEqual(client.get(f"/api/file-list?ensemble_id={bad}&model_id=SYNTH_001").status_code, 400)
+                self.assertEqual(client.get(f"/api/file-content?ensemble_id={bad}&model_id=SYNTH_001&rel_path=x.inc").status_code, 400)
+                self.assertEqual(client.get(f"/api/export-zip?ensemble_id={bad}").status_code, 400)
+                self.assertEqual(client.get(f"/api/download-single-file?ensemble_id={bad}&model_id=SYNTH_001&rel_path=x.inc").status_code, 400)
+
+            # Reject binary/disallowed extensions on file preview & download
+            eid = ens_list[0]["id"]
+            self.assertEqual(
+                client.get(f"/api/file-content?ensemble_id={eid}&model_id=SYNTH_001&rel_path=dataset_ml_features_targets.npz").status_code,
+                403
+            )
+            self.assertEqual(
+                client.get(f"/api/download-single-file?ensemble_id={eid}&model_id=SYNTH_001&rel_path=dataset_ml_features_targets.npz").status_code,
+                403
+            )
+
+            # 5. Request validation bounds
+            self.assertEqual(client.post("/api/generate", json={"n_models": 999}).status_code, 422)
+            self.assertEqual(client.post("/api/generate", json={"sim_engine": "evil"}).status_code, 422)
+            self.assertEqual(client.post("/api/generate", json={"variogram_type": "bad"}).status_code, 422)
+            self.assertEqual(client.post("/api/generate", json={"base_seed": -5}).status_code, 422)
+
+    def test_deck_parser_and_runner_hardening(self):
+        from engine.opm_runner import OpmFlowRunner
+
+        with self.assertRaises(ValueError):
+            DeckParser._append_token_values("99999999*0.2", [])
+        with self.assertRaises(ValueError):
+            DeckParser.resolve_include_path("data/baseline_deck", "../../etc/passwd")
+        with self.assertRaises(ValueError):
+            OpmFlowRunner._to_wsl_path(Path("//unc-server/share/passwd"))
+
+        # Ensure METRIC is pure ASCII
+        deck_txt = Path("data/baseline_deck/HEAD_OF_MODEL_1.DATA").read_text(encoding="utf-8")
+        self.assertIn("\nMETRIC\n", deck_txt.replace("\r\n", "\n"))
 
 
 if __name__ == "__main__":

@@ -59,8 +59,7 @@ class DeckParser:
 
         arr = np.array(values, dtype=np.float64)
         if expected_size is not None and arr.size != expected_size:
-            # If size doesn't match exactly, raise warning or resize
-            pass
+            raise ValueError(f"Expected {expected_size} values in {path.name}, got {arr.size}")
 
         return keyword, arr
 
@@ -70,6 +69,8 @@ class DeckParser:
         if "*" in token:
             parts = token.split("*", 1)
             count = int(parts[0]) if parts[0] else 1
+            if count <= 0 or count > 1_000_000:
+                raise ValueError(f"Invalid repeat count in Eclipse array: {count}")
             val_str = parts[1]
             val = float(val_str) if val_str else 0.0
             values.extend([val] * count)
@@ -133,18 +134,24 @@ class DeckParser:
         Resolves include path handling Windows/Linux slashes and common typos
         (e.g., SCHEDULE.SCH vs SCHEDULRE.SCH).
         """
-        base = Path(base_dir)
+        base = Path(base_dir).resolve()
         norm_inc = include_str.replace("\\", "/").strip()
-        candidate = base / norm_inc
+        if norm_inc.startswith("/") or "\x00" in norm_inc:
+            raise ValueError("Invalid include path")
+        candidate = (base / norm_inc).resolve()
+        if not candidate.is_relative_to(base):
+            raise ValueError("Include path escapes deck directory")
 
         if candidate.is_file():
             return candidate
 
-        # Case-insensitive / typo-tolerant search
+        # Case-insensitive / typo-tolerant search within base
         target_name = Path(norm_inc).name.lower()
         subdirs = [base] + [d for d in base.iterdir() if d.is_dir()]
         for d in subdirs:
             for f in d.iterdir():
+                if not f.resolve().is_relative_to(base):
+                    continue
                 if f.name.lower() == target_name:
                     return f
                 # Handle SCHEDULE vs SCHEDULRE typo

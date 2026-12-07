@@ -7,13 +7,90 @@ const STATE = {
   activeTab: "tab-files",
   activeProperty: "PORO",
   activeLayer: 1,
+  nz: 6,
   activeEnsemble: null,
-  activeModel: "SYNTH_001",
+  activeModel: null,
   activeFileRelPath: null,
   filesList: [],
   ensembles: [],
   system: null
 };
+
+const CONTROLLERS = {
+  ensemble: null,
+  filesList: null,
+  fileContent: null,
+  reservoir: null,
+  mesh3d: null,
+  qc: null,
+  flow: null
+};
+
+let layerDebounceTimer = null;
+let isPollingGeneration = false;
+
+function apiUrl(path, params = {}) {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null) qs.set(k, String(v));
+  }
+  const query = qs.toString();
+  return query ? `${path}?${query}` : path;
+}
+
+function nextSignal(domain) {
+  if (CONTROLLERS[domain]) {
+    CONTROLLERS[domain].abort();
+  }
+  CONTROLLERS[domain] = new AbortController();
+  return CONTROLLERS[domain].signal;
+}
+
+async function fetchJson(url, options = {}) {
+  const res = await fetch(url, options);
+  const contentType = res.headers.get("content-type") || "";
+  const body = contentType.includes("application/json")
+    ? await res.json().catch(() => null)
+    : null;
+
+  if (!res.ok) {
+    let msg = `Ошибка сервера (${res.status})`;
+    if (res.status === 429) msg = "Слишком много запросов. Подождите несколько секунд.";
+    else if (res.status === 409) msg = "Генерация уже выполняется.";
+    else if (res.status === 404) msg = "Запрошенные данные не найдены.";
+    else if (res.status === 400 || res.status === 422) msg = "Некорректные параметры запроса.";
+    const err = new Error(msg);
+    err.status = res.status;
+    err.detail = body && typeof body === "object" ? body.detail : null;
+    throw err;
+  }
+  return body;
+}
+
+async function downloadFromApi(url, fallbackFilename) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    const msg = res.status === 429
+      ? "Слишком много запросов на скачивание. Подождите немного."
+      : `Не удалось скачать файл (${res.status})`;
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  let filename = fallbackFilename;
+  const cd = res.headers.get("content-disposition") || "";
+  const m = cd.match(/filename\*?=(?:UTF-8''|")?([^";\r\n]+)"?/i);
+  if (m && m[1]) {
+    filename = decodeURIComponent(m[1]).replace(/[/\\]/g, "_");
+  }
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = blobUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+}
 
 function isDarkMode() {
   return document.documentElement.classList.contains("dark");
@@ -21,14 +98,28 @@ function isDarkMode() {
 
 function getPlotTheme() {
   const dark = isDarkMode();
+  const gridCol = dark ? "#18181c" : "#f0f0f3";
+  const zeroCol = dark ? "#27272a" : "#e4e4e7";
   return {
     paper_bgcolor: "rgba(0,0,0,0)",
     plot_bgcolor: "rgba(0,0,0,0)",
-    font: { color: dark ? "#71717a" : "#71717a", family: "Inter, sans-serif", size: 11 },
-    margin: { l: 40, r: 20, t: 25, b: 30 },
-    xaxis: { gridcolor: dark ? "#18181c" : "#f0f0f3", zerolinecolor: dark ? "#27272a" : "#e4e4e7" },
-    yaxis: { gridcolor: dark ? "#18181c" : "#f0f0f3", zerolinecolor: dark ? "#27272a" : "#e4e4e7" }
+    font: { color: "#71717a", family: "Inter, -apple-system, sans-serif", size: 11 },
+    margin: { l: 64, r: 24, t: 38, b: 48 },
+    xaxis: { automargin: true, gridcolor: gridCol, zerolinecolor: zeroCol },
+    yaxis: { automargin: true, gridcolor: gridCol, zerolinecolor: zeroCol }
   };
+}
+
+function resizeVisiblePlots() {
+  const plotIds = ["plot-base-heatmap", "plot-synth-heatmap", "plot-3d-reservoir", "plot-variogram", "plot-crossplot", "plot-fopr", "plot-fwct"];
+  plotIds.forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.offsetParent !== null && window.Plotly?.Plots?.resize) {
+      try {
+        Plotly.Plots.resize(el);
+      } catch (_) {}
+    }
+  });
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -54,7 +145,6 @@ function toggleTheme() {
   localStorage.setItem("theme", isDark ? "dark" : "light");
   document.getElementById("theme-btn-label").innerText = isDark ? "Светлая тема" : "Темная тема";
 
-  // Re-render active view to update Plotly canvas themes
   if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
   else if (STATE.activeTab === "tab-3d") render3DMesh();
   else if (STATE.activeTab === "tab-qc") renderQcDiagnostic();
@@ -62,10 +152,8 @@ function toggleTheme() {
 }
 
 function initUIEventListeners() {
-  // Theme switcher
   document.getElementById("btn-toggle-theme").addEventListener("click", toggleTheme);
 
-  // Tabs switching
   document.querySelectorAll(".tab-btn").forEach(btn => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
@@ -79,18 +167,19 @@ function initUIEventListeners() {
       if (tabId === "tab-files") {
         loadFileContent();
       } else if (tabId === "tab-reservoir") {
-        renderReservoirViews();
+        renderReservoirViews().then(resizeVisiblePlots);
       } else if (tabId === "tab-3d") {
-        render3DMesh();
+        render3DMesh().then(resizeVisiblePlots);
       } else if (tabId === "tab-qc") {
-        renderQcDiagnostic();
+        renderQcDiagnostic().then(resizeVisiblePlots);
       } else if (tabId === "tab-flow") {
-        renderFlowCurves();
+        renderFlowCurves().then(resizeVisiblePlots);
       }
     });
   });
 
-  // Slider bindings
+  window.addEventListener("resize", resizeVisiblePlots);
+
   bindSlider("param-n-models", "val-n-models", v => `${v}`);
   bindSlider("param-rx", "val-rx", v => `${parseFloat(v).toFixed(1)} ячеек`);
   bindSlider("param-rz", "val-rz", v => `${parseFloat(v).toFixed(1)} слоев`);
@@ -98,34 +187,28 @@ function initUIEventListeners() {
   bindSlider("param-corr", "val-corr", v => `${parseFloat(v).toFixed(2)}`);
   bindSlider("param-aniso", "val-aniso", v => `${parseFloat(v).toFixed(2)}`);
 
-  // Presets dropdown
   document.getElementById("preset-selector").addEventListener("change", e => {
     applyPreset(e.target.value);
   });
 
-  // Property selector
   document.getElementById("active-property").addEventListener("change", e => {
     STATE.activeProperty = e.target.value;
-    if (STATE.activeTab === "tab-reservoir") {
-      renderReservoirViews();
-    } else if (STATE.activeTab === "tab-3d") {
-      render3DMesh();
-    }
+    if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
+    else if (STATE.activeTab === "tab-3d") render3DMesh();
   });
 
-  // Layer slider
   const layerInput = document.getElementById("active-layer");
   layerInput.addEventListener("input", e => {
-    STATE.activeLayer = parseInt(e.target.value);
-    document.getElementById("active-layer-text").innerText = `${STATE.activeLayer} / 6`;
+    STATE.activeLayer = parseInt(e.target.value, 10) || 1;
+    document.getElementById("active-layer-text").innerText = `${STATE.activeLayer} / ${STATE.nz}`;
     if (STATE.activeTab === "tab-reservoir") {
-      renderReservoirViews();
+      clearTimeout(layerDebounceTimer);
+      layerDebounceTimer = setTimeout(() => renderReservoirViews(), 90);
     }
   });
 
-  // Model selector
   document.getElementById("active-model-select").addEventListener("change", e => {
-    STATE.activeModel = e.target.value;
+    STATE.activeModel = e.target.value || null;
     loadModelFilesList();
     if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
     if (STATE.activeTab === "tab-3d") render3DMesh();
@@ -133,39 +216,73 @@ function initUIEventListeners() {
     if (STATE.activeTab === "tab-flow") renderFlowCurves();
   });
 
-  // Ensemble selector
   document.getElementById("ensemble-selector").addEventListener("change", e => {
-    STATE.activeEnsemble = e.target.value;
-    loadEnsembleModels(e.target.value);
+    STATE.activeEnsemble = e.target.value || null;
+    loadEnsembleModels(STATE.activeEnsemble);
   });
 
-  // Generate Button
   document.getElementById("btn-generate").addEventListener("click", startBatchGeneration);
 
-  // Export buttons
-  document.getElementById("btn-export-zip-top").addEventListener("click", () => {
+  document.getElementById("btn-export-zip-top").addEventListener("click", async () => {
     if (!STATE.activeEnsemble) return;
-    window.location.href = `api/export-zip?ensemble_id=${STATE.activeEnsemble}`;
+    try {
+      const url = apiUrl("api/export-zip", { ensemble_id: STATE.activeEnsemble });
+      await downloadFromApi(url, `${STATE.activeEnsemble}.zip`);
+    } catch (err) {
+      alert(err.message);
+    }
   });
 
-  document.getElementById("btn-download-active-model-zip").addEventListener("click", () => {
+  document.getElementById("btn-download-active-model-zip").addEventListener("click", async () => {
     if (!STATE.activeEnsemble || !STATE.activeModel) return;
-    window.location.href = `api/export-zip?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}`;
+    try {
+      const url = apiUrl("api/export-zip", {
+        ensemble_id: STATE.activeEnsemble,
+        model_id: STATE.activeModel
+      });
+      await downloadFromApi(url, `${STATE.activeModel}.zip`);
+    } catch (err) {
+      alert(err.message);
+    }
   });
 
-  document.getElementById("btn-download-single-file").addEventListener("click", () => {
+  document.getElementById("btn-download-single-file").addEventListener("click", async () => {
     if (!STATE.activeEnsemble || !STATE.activeModel || !STATE.activeFileRelPath) return;
-    window.location.href = `api/download-single-file?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}&rel_path=${encodeURIComponent(STATE.activeFileRelPath)}`;
+    try {
+      const url = apiUrl("api/download-single-file", {
+        ensemble_id: STATE.activeEnsemble,
+        model_id: STATE.activeModel,
+        rel_path: STATE.activeFileRelPath
+      });
+      const fallback = STATE.activeFileRelPath.split("/").pop() || "deck.txt";
+      await downloadFromApi(url, fallback);
+    } catch (err) {
+      alert(err.message);
+    }
   });
 
-  // Copy code button
-  document.getElementById("btn-copy-code").addEventListener("click", () => {
+  document.getElementById("btn-copy-code").addEventListener("click", async () => {
     const code = document.getElementById("code-content").innerText;
-    navigator.clipboard.writeText(code).then(() => {
-      const btnText = document.getElementById("copy-btn-text");
+    const btnText = document.getElementById("copy-btn-text");
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(code);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = code;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
       btnText.innerText = "Скопировано!";
       setTimeout(() => { btnText.innerText = "Копировать"; }, 1500);
-    });
+    } catch (_) {
+      btnText.innerText = "Ошибка";
+      setTimeout(() => { btnText.innerText = "Копировать"; }, 1500);
+    }
   });
 }
 
@@ -204,18 +321,27 @@ function setSlider(sliderId, textId, val, textVal) {
 
 async function loadSystemStatus() {
   try {
-    const res = await fetch("api/system");
-    const data = await res.json();
+    const data = await fetchJson(apiUrl("api/system"));
     STATE.system = data;
 
-    if (data.base_model && data.base_model.dimens) {
+    if (data.base_model && Array.isArray(data.base_model.dimens)) {
       const [nx, ny, nz] = data.base_model.dimens;
       document.getElementById("dimens-text").innerText = `${nx}×${ny}×${nz}`;
+      if (nz > 0) {
+        STATE.nz = nz;
+        const layerInput = document.getElementById("active-layer");
+        layerInput.max = String(nz);
+        if (STATE.activeLayer > nz) {
+          STATE.activeLayer = nz;
+          layerInput.value = String(nz);
+        }
+        document.getElementById("active-layer-text").innerText = `${STATE.activeLayer} / ${STATE.nz}`;
+      }
     }
 
     if (data.opm_flow) {
       const badge = document.getElementById("opm-status-text");
-      badge.innerText = data.opm_flow.available ? data.opm_flow.engine.toUpperCase() : "Прокси 3D";
+      badge.innerText = data.opm_flow.available ? String(data.opm_flow.engine).toUpperCase() : "Прокси 3D";
     }
   } catch (err) {
     console.error("Error loading system status:", err);
@@ -223,52 +349,58 @@ async function loadSystemStatus() {
 }
 
 async function loadEnsemblesList() {
+  const select = document.getElementById("ensemble-selector");
   try {
-    const res = await fetch("api/ensembles");
-    const ensembles = await res.json();
-    STATE.ensembles = ensembles;
-
-    const select = document.getElementById("ensemble-selector");
+    const ensembles = await fetchJson(apiUrl("api/ensembles"));
+    STATE.ensembles = Array.isArray(ensembles) ? ensembles : [];
     select.innerHTML = "";
 
-    if (ensembles.length === 0) {
+    if (STATE.ensembles.length === 0) {
+      STATE.activeEnsemble = null;
+      STATE.activeModel = null;
       select.innerHTML = `<option value="">Нет сохраненных ансамблей</option>`;
+      document.getElementById("active-model-select").innerHTML = `<option value="">-</option>`;
+      document.getElementById("file-tree-container").textContent = "Файлы отсутствуют";
       return;
     }
 
-    ensembles.forEach((ens, idx) => {
+    STATE.ensembles.forEach((ens, idx) => {
       const opt = document.createElement("option");
       opt.value = ens.id;
-      opt.innerText = `${ens.id} (${ens.n_models} мод.)`;
+      opt.textContent = `${ens.id} (${ens.n_models} мод.)`;
       if (idx === 0) opt.selected = true;
       select.appendChild(opt);
     });
 
-    STATE.activeEnsemble = ensembles[0].id;
-    await loadEnsembleModels(ensembles[0].id);
+    STATE.activeEnsemble = STATE.ensembles[0].id;
+    await loadEnsembleModels(STATE.activeEnsemble);
   } catch (err) {
     console.error("Error loading ensembles:", err);
+    select.innerHTML = `<option value="">Ошибка загрузки</option>`;
   }
 }
 
 async function loadEnsembleModels(ensembleId) {
   if (!ensembleId) return;
+  const signal = nextSignal("ensemble");
+  const modelSelect = document.getElementById("active-model-select");
   try {
-    const res = await fetch(`api/ensemble-details?ensemble_id=${ensembleId}`);
-    const data = await res.json();
-
-    const modelSelect = document.getElementById("active-model-select");
+    const data = await fetchJson(apiUrl("api/ensemble-details", { ensemble_id: ensembleId }), { signal });
     modelSelect.innerHTML = "";
 
-    if (data.models && data.models.length > 0) {
+    if (data && Array.isArray(data.models) && data.models.length > 0) {
       data.models.forEach((m, idx) => {
         const opt = document.createElement("option");
         opt.value = m.model_id;
-        opt.innerText = m.model_id;
+        opt.textContent = m.model_id;
         if (idx === 0) opt.selected = true;
         modelSelect.appendChild(opt);
       });
       STATE.activeModel = data.models[0].model_id;
+    } else {
+      STATE.activeModel = null;
+      modelSelect.innerHTML = `<option value="">-</option>`;
+      return;
     }
 
     await loadModelFilesList();
@@ -277,7 +409,10 @@ async function loadEnsembleModels(ensembleId) {
     if (STATE.activeTab === "tab-qc") renderQcDiagnostic();
     if (STATE.activeTab === "tab-flow") renderFlowCurves();
   } catch (err) {
+    if (err.name === "AbortError") return;
     console.error("Error loading ensemble details:", err);
+    STATE.activeModel = null;
+    modelSelect.innerHTML = `<option value="">Ошибка</option>`;
   }
 }
 
@@ -287,49 +422,68 @@ async function loadEnsembleModels(ensembleId) {
 
 async function loadModelFilesList() {
   if (!STATE.activeEnsemble || !STATE.activeModel) return;
+  const signal = nextSignal("filesList");
+  const container = document.getElementById("file-tree-container");
   try {
-    const res = await fetch(`api/file-list?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}`);
-    const files = await res.json();
-    STATE.filesList = files;
+    const files = await fetchJson(
+      apiUrl("api/file-list", { ensemble_id: STATE.activeEnsemble, model_id: STATE.activeModel }),
+      { signal }
+    );
+    STATE.filesList = Array.isArray(files) ? files : [];
 
-    const container = document.getElementById("file-tree-container");
-    container.innerHTML = "";
-    document.getElementById("file-count-badge").innerText = `${files.length} файлов`;
+    container.textContent = "";
+    document.getElementById("file-count-badge").innerText = `${STATE.filesList.length} файлов`;
 
-    if (!Array.isArray(files) || files.length === 0) {
-      container.innerHTML = `<div class="p-3 text-xs" style="color: var(--text-muted)">Файлы отсутствуют</div>`;
+    if (STATE.filesList.length === 0) {
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "p-3 text-xs";
+      emptyEl.style.color = "var(--text-muted)";
+      emptyEl.textContent = "Файлы отсутствуют";
+      container.appendChild(emptyEl);
+      STATE.activeFileRelPath = null;
       return;
     }
 
     const prevPath = STATE.activeFileRelPath;
     let initialIdx = 0;
     if (prevPath) {
-      const foundIdx = files.findIndex(f => f.rel_path === prevPath);
+      const foundIdx = STATE.filesList.findIndex(f => f.rel_path === prevPath);
       if (foundIdx >= 0) initialIdx = foundIdx;
     }
 
-    files.forEach((file, idx) => {
+    STATE.filesList.forEach((file, idx) => {
       const isSelected = idx === initialIdx;
       const row = document.createElement("div");
       row.className = "flex items-center justify-between px-2.5 py-1.5 rounded cursor-pointer transition-colors hover:opacity-80 " +
                       (isSelected ? "font-semibold" : "");
       row.style.background = isSelected ? "var(--surface-hover)" : "transparent";
       row.style.color = isSelected ? "var(--text-primary)" : "var(--text-secondary)";
-      
-      const sizeKb = (file.size_bytes / 1024).toFixed(1);
-      
+
+      const sizeKb = ((Number(file.size_bytes) || 0) / 1024).toFixed(1);
       let badgeStyle = "color: var(--text-muted); border-color: var(--border);";
       if (file.type === "data") badgeStyle = "color: #d97706; border-color: #f59e0b;";
       else if (file.type === "inc" || file.type === "sch") badgeStyle = "color: #0284c7; border-color: #38bdf8;";
       else if (file.type === "csv") badgeStyle = "color: #059669; border-color: #34d399;";
 
-      row.innerHTML = `
-        <div class="flex items-center gap-2 truncate">
-          <span class="text-[9px] uppercase px-1 py-0.2 rounded border font-mono font-medium" style="${badgeStyle}">${file.type}</span>
-          <span class="truncate">${file.name}</span>
-        </div>
-        <span class="text-[10px] shrink-0" style="color: var(--text-muted);">${sizeKb}K</span>
-      `;
+      const left = document.createElement("div");
+      left.className = "flex items-center gap-2 truncate";
+
+      const badge = document.createElement("span");
+      badge.className = "text-[9px] uppercase px-1 py-0.2 rounded border font-mono font-medium";
+      badge.style.cssText = badgeStyle;
+      badge.textContent = String(file.type ?? "");
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "truncate";
+      nameSpan.textContent = String(file.name ?? "");
+
+      const sizeSpan = document.createElement("span");
+      sizeSpan.className = "text-[10px] shrink-0";
+      sizeSpan.style.color = "var(--text-muted)";
+      sizeSpan.textContent = `${sizeKb}K`;
+
+      left.append(badge, nameSpan);
+      row.append(left, sizeSpan);
 
       row.addEventListener("click", () => {
         Array.from(container.children).forEach(d => {
@@ -347,30 +501,44 @@ async function loadModelFilesList() {
       container.appendChild(row);
     });
 
-    STATE.activeFileRelPath = files[initialIdx].rel_path;
+    STATE.activeFileRelPath = STATE.filesList[initialIdx].rel_path;
     await loadFileContent();
   } catch (err) {
+    if (err.name === "AbortError") return;
     console.error("Error loading model files list:", err);
+    container.textContent = "";
+    document.getElementById("file-count-badge").innerText = "0 файлов";
   }
 }
 
 async function loadFileContent() {
   if (!STATE.activeEnsemble || !STATE.activeModel || !STATE.activeFileRelPath) return;
+  const signal = nextSignal("fileContent");
   try {
-    const res = await fetch(
-      `api/file-content?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}&rel_path=${encodeURIComponent(STATE.activeFileRelPath)}`
+    const data = await fetchJson(
+      apiUrl("api/file-content", {
+        ensemble_id: STATE.activeEnsemble,
+        model_id: STATE.activeModel,
+        rel_path: STATE.activeFileRelPath
+      }),
+      { signal }
     );
-    const data = await res.json();
 
-    document.getElementById("active-filename").innerText = data.filename;
-    const sizeKb = (data.size_bytes / 1024).toFixed(1);
-    document.getElementById("active-file-stats").innerText = `${data.line_count} строк · ${sizeKb} KB`;
+    document.getElementById("active-filename").innerText = data.filename || "-";
+    const sizeKb = ((Number(data.size_bytes) || 0) / 1024).toFixed(1);
+    document.getElementById("active-file-stats").innerText = `${data.line_count ?? 0} строк · ${sizeKb} KB`;
 
-    const lineNumbers = Array.from({ length: data.line_count }, (_, i) => i + 1).join("\n");
+    const lineCount = Number(data.line_count) || 0;
+    const lineNumbers = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
     document.getElementById("code-line-numbers").innerText = lineNumbers;
-    document.getElementById("code-content").innerText = data.content;
+    document.getElementById("code-content").innerText = data.content || "";
   } catch (err) {
+    if (err.name === "AbortError") return;
     console.error("Error loading file content:", err);
+    document.getElementById("active-filename").innerText = "-";
+    document.getElementById("active-file-stats").innerText = "- строк · - KB";
+    document.getElementById("code-line-numbers").innerText = "";
+    document.getElementById("code-content").innerText = err.message || "Не удалось загрузить файл.";
   }
 }
 
@@ -379,16 +547,19 @@ async function loadFileContent() {
 // ==========================================
 
 async function renderReservoirViews() {
+  const signal = nextSignal("reservoir");
   await Promise.all([
-    renderBaseHeatmap(),
-    renderSynthHeatmap()
+    renderBaseHeatmap(signal),
+    renderSynthHeatmap(signal)
   ]);
 }
 
-async function renderBaseHeatmap() {
+async function renderBaseHeatmap(signal) {
   try {
-    const res = await fetch(`api/base-slice?property_name=${STATE.activeProperty}&layer_k=${STATE.activeLayer}`);
-    const data = await res.json();
+    const data = await fetchJson(
+      apiUrl("api/base-slice", { property_name: STATE.activeProperty, layer_k: STATE.activeLayer }),
+      { signal }
+    );
 
     document.getElementById("base-stats-label").innerText = `min: ${data.min.toFixed(3)} | max: ${data.max.toFixed(3)}`;
 
@@ -401,25 +572,33 @@ async function renderBaseHeatmap() {
       colorbar: { len: 0.9, thickness: 8, tickfont: { color: "#71717a" } }
     }];
 
+    const theme = getPlotTheme();
     const layout = {
-      ...getPlotTheme(),
-      xaxis: { title: "X (Колонки I)", ...getPlotTheme().xaxis },
-      yaxis: { title: "Y (Ряды J)", ...getPlotTheme().yaxis }
+      ...theme,
+      xaxis: { title: "X (Колонки I)", ...theme.xaxis },
+      yaxis: { title: "Y (Ряды J)", ...theme.yaxis }
     };
 
     Plotly.react("plot-base-heatmap", plotData, layout, { responsive: true, displayModeBar: false });
   } catch (err) {
+    if (err.name === "AbortError") return;
     console.error("Error rendering base heatmap:", err);
+    document.getElementById("base-stats-label").innerText = "min: - | max: -";
   }
 }
 
-async function renderSynthHeatmap() {
+async function renderSynthHeatmap(signal) {
   if (!STATE.activeEnsemble || !STATE.activeModel) return;
   try {
-    const res = await fetch(
-      `api/model-slice?ensemble_id=${STATE.activeEnsemble}&model_id=${STATE.activeModel}&property_name=${STATE.activeProperty}&layer_k=${STATE.activeLayer}`
+    const data = await fetchJson(
+      apiUrl("api/model-slice", {
+        ensemble_id: STATE.activeEnsemble,
+        model_id: STATE.activeModel,
+        property_name: STATE.activeProperty,
+        layer_k: STATE.activeLayer
+      }),
+      { signal }
     );
-    const data = await res.json();
 
     document.getElementById("synth-stats-label").innerText = `min: ${data.min.toFixed(3)} | max: ${data.max.toFixed(3)}`;
 
@@ -432,33 +611,50 @@ async function renderSynthHeatmap() {
       colorbar: { len: 0.9, thickness: 8, tickfont: { color: "#71717a" } }
     }];
 
+    const theme = getPlotTheme();
     const layout = {
-      ...getPlotTheme(),
-      xaxis: { title: "X (Колонки I)", ...getPlotTheme().xaxis },
-      yaxis: { title: "Y (Ряды J)", ...getPlotTheme().yaxis }
+      ...theme,
+      xaxis: { title: "X (Колонки I)", ...theme.xaxis },
+      yaxis: { title: "Y (Ряды J)", ...theme.yaxis }
     };
 
     Plotly.react("plot-synth-heatmap", plotData, layout, { responsive: true, displayModeBar: false });
   } catch (err) {
+    if (err.name === "AbortError") return;
     console.error("Error rendering synth heatmap:", err);
+    document.getElementById("synth-stats-label").innerText = "min: - | max: -";
   }
 }
 
 async function render3DMesh() {
+  const signal = nextSignal("mesh3d");
+  const statsEl = document.getElementById("mesh3d-stats-label");
   try {
     const url = (STATE.activeEnsemble && STATE.activeModel)
-      ? `api/model-3d?ensemble_id=${encodeURIComponent(STATE.activeEnsemble)}&model_id=${encodeURIComponent(STATE.activeModel)}&property_name=${STATE.activeProperty}`
-      : `api/base-3d?property_name=${STATE.activeProperty}`;
-    const res = await fetch(url);
-    const data = await res.json();
+      ? apiUrl("api/model-3d", {
+          ensemble_id: STATE.activeEnsemble,
+          model_id: STATE.activeModel,
+          property_name: STATE.activeProperty
+        })
+      : apiUrl("api/base-3d", { property_name: STATE.activeProperty });
+    const data = await fetchJson(url, { signal });
 
-    const vals = data.values || [];
-    const minVal = vals.length ? Math.min(...vals) : 0;
-    const maxVal = vals.length ? Math.max(...vals) : 1;
-    const statsEl = document.getElementById("mesh3d-stats-label");
+    const vals = Array.isArray(data.values) ? data.values : [];
+    let minVal = 0;
+    let maxVal = 0;
+    if (vals.length > 0) {
+      minVal = vals[0];
+      maxVal = vals[0];
+      for (let i = 1; i < vals.length; i++) {
+        if (vals[i] < minVal) minVal = vals[i];
+        if (vals[i] > maxVal) maxVal = vals[i];
+      }
+    }
     if (statsEl) {
       const mLabel = (STATE.activeEnsemble && STATE.activeModel) ? STATE.activeModel : "EX1 (База)";
-      statsEl.innerText = `${mLabel} · ${STATE.activeProperty} · min: ${minVal.toFixed(3)} | max: ${maxVal.toFixed(3)}`;
+      statsEl.innerText = vals.length
+        ? `${mLabel} · ${STATE.activeProperty} · min: ${minVal.toFixed(3)} | max: ${maxVal.toFixed(3)}`
+        : `${mLabel} · нет данных`;
     }
 
     const plotData = [{
@@ -492,15 +688,20 @@ async function render3DMesh() {
 
     Plotly.react("plot-3d-reservoir", plotData, layout, { responsive: true });
   } catch (err) {
+    if (err.name === "AbortError") return;
     console.error("Error rendering 3D mesh:", err);
+    if (statsEl) statsEl.innerText = "Ошибка загрузки 3D";
   }
 }
 
 async function renderQcDiagnostic() {
+  const signal = nextSignal("qc");
   try {
-    const url = `api/qc-diagnostic?ensemble_id=${STATE.activeEnsemble || ""}&model_id=${STATE.activeModel || ""}`;
-    const res = await fetch(url);
-    const data = await res.json();
+    const url = apiUrl("api/qc-diagnostic", {
+      ensemble_id: STATE.activeEnsemble || "",
+      model_id: STATE.activeModel || ""
+    });
+    const data = await fetchJson(url, { signal });
 
     if (data.summary_metrics) {
       const m = data.summary_metrics;
@@ -509,9 +710,15 @@ async function renderQcDiagnostic() {
         m.vertical_continuity === "PRESERVED" ? `Норма (${m.z_lag1_ratio})` : `Слабая (${m.z_lag1_ratio})`;
       document.getElementById("qc-petro-val").innerText = m.petro_corr_r !== undefined ? m.petro_corr_r.toFixed(2) : "-";
       document.getElementById("qc-aniso-val").innerText = m.anisotropy_kz_kx !== undefined ? m.anisotropy_kz_kx.toFixed(2) : "-";
+    } else {
+      document.getElementById("qc-score-val").innerText = "-";
+      document.getElementById("qc-z-val").innerText = "-";
+      document.getElementById("qc-petro-val").innerText = "-";
+      document.getElementById("qc-aniso-val").innerText = "-";
     }
 
     const dark = isDarkMode();
+    const theme = getPlotTheme();
     const varData = [
       {
         x: data.lags_z,
@@ -539,16 +746,24 @@ async function renderQcDiagnostic() {
       });
     }
 
+    const legendTop = {
+      orientation: "h",
+      x: 0,
+      y: 1.02,
+      yanchor: "bottom",
+      bgcolor: "rgba(0,0,0,0)",
+      font: { color: dark ? "#a1a1aa" : "#52525b", size: 10 }
+    };
+
     const varLayout = {
-      ...getPlotTheme(),
-      xaxis: { title: "Лаг расстояния h", ...getPlotTheme().xaxis },
-      yaxis: { title: "Полудисперсия γ(h)", ...getPlotTheme().yaxis },
-      legend: { x: 0.05, y: 0.95, font: { color: dark ? "#a1a1aa" : "#52525b" } }
+      ...theme,
+      xaxis: { title: "Лаг расстояния h", ...theme.xaxis },
+      yaxis: { title: "Полудисперсия γ(h)", ...theme.yaxis },
+      legend: legendTop
     };
 
     Plotly.react("plot-variogram", varData, varLayout, { responsive: true });
 
-    // Petro Cross-Plot
     const scatterData = [{
       x: data.base_scatter.poro,
       y: data.base_scatter.permx,
@@ -562,38 +777,43 @@ async function renderQcDiagnostic() {
         x: data.synth_scatter.poro,
         y: data.synth_scatter.permx,
         mode: "markers",
-        name: STATE.activeModel,
+        name: STATE.activeModel || "Синтетика",
         marker: { color: dark ? "#e4e4e7" : "#0f172a", size: 5, opacity: 0.85 }
       });
     }
 
     const crossLayout = {
-      ...getPlotTheme(),
-      xaxis: { title: "Пористость (PORO)", ...getPlotTheme().xaxis },
-      yaxis: { title: "Проницаемость (мД, лог. шкала)", type: "log", ...getPlotTheme().yaxis },
-      legend: { x: 0.05, y: 0.95, font: { color: dark ? "#a1a1aa" : "#52525b" } }
+      ...theme,
+      xaxis: { title: "Пористость (PORO)", ...theme.xaxis },
+      yaxis: { title: "Проницаемость, мД", type: "log", ...theme.yaxis },
+      legend: legendTop
     };
 
     Plotly.react("plot-crossplot", scatterData, crossLayout, { responsive: true });
   } catch (err) {
+    if (err.name === "AbortError") return;
     console.error("Error rendering QC diagnostics:", err);
   }
 }
 
 async function renderFlowCurves() {
   if (!STATE.activeEnsemble) return;
+  const signal = nextSignal("flow");
   try {
-    const res = await fetch(
-      `api/flow-curves?ensemble_id=${encodeURIComponent(STATE.activeEnsemble)}&model_id=${encodeURIComponent(STATE.activeModel || "")}`
+    const data = await fetchJson(
+      apiUrl("api/flow-curves", {
+        ensemble_id: STATE.activeEnsemble,
+        model_id: STATE.activeModel || ""
+      }),
+      { signal }
     );
-    const data = await res.json();
     const dark = isDarkMode();
+    const theme = getPlotTheme();
     const timeDays = data.time_days || [];
 
     const foprData = [];
     const fwctData = [];
 
-    // Faint background curves for all ensemble realizations to illustrate variability
     if (data.ensemble) {
       Object.entries(data.ensemble).forEach(([mid, curves]) => {
         if (mid === STATE.activeModel) return;
@@ -618,7 +838,6 @@ async function renderFlowCurves() {
       });
     }
 
-    // Baseline curve
     if (data.base && data.base.FOPR && data.base.FOPR.length > 0) {
       foprData.push({
         x: timeDays,
@@ -636,43 +855,111 @@ async function renderFlowCurves() {
       });
     }
 
-    // Selected synthetic realization curve
     if (data.selected) {
       foprData.push({
         x: data.selected.time_days,
         y: data.selected.FOPR,
-        name: STATE.activeModel,
+        name: STATE.activeModel || "Синтетика",
         mode: "lines",
         line: { color: dark ? "#f4f4f5" : "#0f172a", width: 2.2 }
       });
       fwctData.push({
         x: data.selected.time_days,
         y: data.selected.FWCT,
-        name: STATE.activeModel,
+        name: STATE.activeModel || "Синтетика",
         mode: "lines",
         line: { color: "#0284c7", width: 2.2 }
       });
     }
 
+    const legendTop = {
+      orientation: "h",
+      x: 0,
+      y: 1.02,
+      yanchor: "bottom",
+      bgcolor: "rgba(0,0,0,0)",
+      font: { color: dark ? "#a1a1aa" : "#52525b", size: 10 }
+    };
+
     const foprLayout = {
-      ...getPlotTheme(),
-      xaxis: { title: "Дни разработки", ...getPlotTheme().xaxis },
-      yaxis: { title: "Дебит нефти, м³/сут", ...getPlotTheme().yaxis },
-      legend: { x: 0.65, y: 0.95, font: { color: dark ? "#a1a1aa" : "#52525b" } }
+      ...theme,
+      xaxis: { title: "Дни разработки", ...theme.xaxis },
+      yaxis: { title: "Дебит нефти, м³/сут", ...theme.yaxis },
+      legend: legendTop
     };
 
     const fwctLayout = {
-      ...getPlotTheme(),
-      xaxis: { title: "Дни разработки", ...getPlotTheme().xaxis },
-      yaxis: { title: "Обводненность", range: [0, 1], ...getPlotTheme().yaxis },
-      legend: { x: 0.05, y: 0.95, font: { color: dark ? "#a1a1aa" : "#52525b" } }
+      ...theme,
+      xaxis: { title: "Дни разработки", ...theme.xaxis },
+      yaxis: { title: "Обводненность", range: [0, 1], ...theme.yaxis },
+      legend: legendTop
     };
 
     Plotly.react("plot-fopr", foprData, foprLayout, { responsive: true });
     Plotly.react("plot-fwct", fwctData, fwctLayout, { responsive: true });
   } catch (err) {
+    if (err.name === "AbortError") return;
     console.error("Error rendering flow curves:", err);
   }
+}
+
+async function pollGenerationStatus() {
+  if (isPollingGeneration) return;
+  isPollingGeneration = true;
+
+  const btn = document.getElementById("btn-generate");
+  const progressMsg = document.getElementById("progress-msg");
+  const progressPct = document.getElementById("progress-pct");
+  const progressBar = document.getElementById("progress-bar");
+  let consecutiveFailures = 0;
+
+  const stepPoll = async () => {
+    try {
+      const status = await fetchJson(apiUrl("api/generation-status"));
+      consecutiveFailures = 0;
+
+      const msg = typeof status.message === "string" ? status.message : "Выполняется...";
+      progressMsg.innerText = msg;
+      const pct = status.total_steps > 0 ? Math.round((status.current_step / status.total_steps) * 100) : 0;
+      progressPct.innerText = `${pct}%`;
+      progressBar.style.width = `${pct}%`;
+
+      if (!status.is_running) {
+        isPollingGeneration = false;
+        btn.disabled = false;
+        btn.classList.remove("opacity-50");
+
+        if (msg.startsWith("Error:")) {
+          progressMsg.innerText = "Ошибка генерации на сервере";
+          progressMsg.classList.add("text-red-500");
+        } else {
+          await loadEnsemblesList();
+          if (STATE.activeTab === "tab-files") loadModelFilesList();
+          if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
+          if (STATE.activeTab === "tab-3d") render3DMesh();
+          if (STATE.activeTab === "tab-qc") renderQcDiagnostic();
+          if (STATE.activeTab === "tab-flow") renderFlowCurves();
+          progressMsg.innerText = "Готово";
+          progressMsg.classList.remove("text-red-500");
+        }
+        return;
+      }
+      setTimeout(stepPoll, 600);
+    } catch (err) {
+      consecutiveFailures += 1;
+      if (consecutiveFailures < 3) {
+        setTimeout(stepPoll, 1200);
+        return;
+      }
+      isPollingGeneration = false;
+      btn.disabled = false;
+      btn.classList.remove("opacity-50");
+      progressMsg.innerText = err.message || "Потеряна связь с сервером";
+      progressMsg.classList.add("text-red-500");
+    }
+  };
+
+  setTimeout(stepPoll, 500);
 }
 
 async function startBatchGeneration() {
@@ -685,9 +972,13 @@ async function startBatchGeneration() {
   btn.disabled = true;
   btn.classList.add("opacity-50");
   progressBox.classList.remove("hidden");
+  progressMsg.classList.remove("text-red-500");
+  progressMsg.innerText = "Запуск...";
+  progressPct.innerText = "0%";
+  progressBar.style.width = "0%";
 
   const payload = {
-    n_models: parseInt(document.getElementById("param-n-models").value),
+    n_models: parseInt(document.getElementById("param-n-models").value, 10),
     rx: parseFloat(document.getElementById("param-rx").value),
     ry: parseFloat(document.getElementById("param-rx").value),
     rz: parseFloat(document.getElementById("param-rz").value),
@@ -696,57 +987,25 @@ async function startBatchGeneration() {
     aniso_z: parseFloat(document.getElementById("param-aniso").value),
     sim_engine: document.getElementById("sim-engine").value,
     run_simulation: true,
-    base_seed: Math.floor(Math.random() * 10000)
+    base_seed: Math.floor(Math.random() * 100000)
   };
 
   try {
-    const res = await fetch("api/generate", {
+    await fetchJson(apiUrl("api/generate"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
-
-    if (!res.ok) throw new Error("Failed to start generation");
-
-    const timer = setInterval(async () => {
-      try {
-        const sRes = await fetch("api/generation-status");
-        const status = await sRes.json();
-
-        progressMsg.innerText = status.message;
-        const pct = status.total_steps > 0 ? Math.round((status.current_step / status.total_steps) * 100) : 0;
-        progressPct.innerText = `${pct}%`;
-        progressBar.style.width = `${pct}%`;
-
-        if (!status.is_running) {
-          clearInterval(timer);
-          btn.disabled = false;
-          btn.classList.remove("opacity-50");
-          if (status.message && status.message.startsWith("Error:")) {
-            progressMsg.innerText = status.message;
-            progressMsg.classList.add("text-red-500");
-          } else {
-            await loadEnsemblesList();
-            if (STATE.activeTab === "tab-files") loadModelFilesList();
-            if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
-            if (STATE.activeTab === "tab-3d") render3DMesh();
-            if (STATE.activeTab === "tab-qc") renderQcDiagnostic();
-            if (STATE.activeTab === "tab-flow") renderFlowCurves();
-            progressMsg.innerText = "Готово";
-            progressMsg.classList.remove("text-red-500");
-          }
-        }
-      } catch (e) {
-        clearInterval(timer);
-        btn.disabled = false;
-        btn.classList.remove("opacity-50");
-      }
-    }, 600);
-
+    pollGenerationStatus();
   } catch (err) {
-    alert("Ошибка генерации: " + err.message);
+    if (err.status === 409) {
+      progressMsg.innerText = "Генерация уже запущена, подключаюсь...";
+      pollGenerationStatus();
+      return;
+    }
     btn.disabled = false;
     btn.classList.remove("opacity-50");
-    progressBox.classList.add("hidden");
+    progressMsg.innerText = err.message || "Ошибка запуска";
+    progressMsg.classList.add("text-red-500");
   }
 }

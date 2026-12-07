@@ -6,7 +6,7 @@
   <title>OPM-Synth Studio</title>
   <script src="vendor/tailwindcss.js"></script>
   <script src="vendor/plotly.min.js"></script>
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body class="min-h-screen flex flex-col antialiased">
 
@@ -44,10 +44,10 @@
   </header>
 
   <!-- Workspace Container -->
-  <div class="flex-1 flex overflow-hidden">
+  <div class="flex-1 flex flex-col lg:flex-row lg:overflow-hidden">
     
     <!-- Left Sidebar: Parameters & Inspector -->
-    <aside class="w-72 p-3.5 flex flex-col gap-3.5 overflow-y-auto shrink-0 custom-scrollbar border-r" style="background: var(--surface); border-color: var(--border);">
+    <aside class="w-full lg:w-72 p-3.5 flex flex-col gap-3.5 lg:overflow-y-auto shrink-0 custom-scrollbar border-b lg:border-b-0 lg:border-r" style="background: var(--surface); border-color: var(--border);">
       
       <!-- Preset -->
       <div>
@@ -156,36 +156,36 @@
     </aside>
 
     <!-- Main Content Canvas -->
-    <main class="flex-1 flex flex-col overflow-hidden" style="background: var(--background);">
+    <main class="flex-1 flex flex-col min-w-0 overflow-hidden" style="background: var(--background);">
       
       <!-- Subnavigation Toolbar: Segmented Controls -->
-      <div class="px-4 py-2 flex items-center justify-between shrink-0 border-b" style="background: var(--surface); border-color: var(--border);">
+      <div class="px-4 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0 border-b" style="background: var(--surface); border-color: var(--border);">
         
         <!-- Segmented Tab Switcher -->
-        <div class="inline-flex p-0.5 rounded-md gap-0.5 text-xs border" style="background: var(--tab-bg); border-color: var(--border);">
-          <button data-tab="tab-files" class="tab-btn segmented-tab active px-3 py-1 font-medium">
+        <div class="inline-flex flex-wrap sm:flex-nowrap overflow-x-auto max-w-full p-0.5 rounded-md gap-0.5 text-xs border" style="background: var(--tab-bg); border-color: var(--border);">
+          <button data-tab="tab-files" class="tab-btn segmented-tab active px-3 py-1 font-medium whitespace-nowrap">
             Текстовые файлы (.DATA / .INC)
           </button>
-          <button data-tab="tab-reservoir" class="tab-btn segmented-tab px-3 py-1 font-medium">
+          <button data-tab="tab-reservoir" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
             2D Срезы
           </button>
-          <button data-tab="tab-3d" class="tab-btn segmented-tab px-3 py-1 font-medium">
+          <button data-tab="tab-3d" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
             3D Сетка
           </button>
-          <button data-tab="tab-qc" class="tab-btn segmented-tab px-3 py-1 font-medium">
+          <button data-tab="tab-qc" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
             Контроль качества
           </button>
-          <button data-tab="tab-flow" class="tab-btn segmented-tab px-3 py-1 font-medium">
+          <button data-tab="tab-flow" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
             Добыча
           </button>
         </div>
 
         <!-- Global Selectors: Model, Property, Layer -->
-        <div class="flex items-center gap-2.5 text-xs">
+        <div class="flex flex-wrap items-center gap-2 text-xs">
           <div class="flex items-center gap-1.5 px-2.5 py-1 rounded border" style="background: var(--surface-panel); border-color: var(--border);">
             <span style="color: var(--text-muted);">Модель:</span>
             <select id="active-model-select" class="bg-transparent font-mono font-medium focus:outline-none cursor-pointer" style="color: var(--text-primary);">
-              <option value="SYNTH_001">SYNTH_001</option>
+              <option value="">-</option>
             </select>
           </div>
 
@@ -210,10 +210,10 @@
       </div>
 
       <!-- TAB: TEXT FILES & CODE INSPECTOR -->
-      <div id="tab-files" class="tab-content flex-1 flex overflow-hidden">
+      <div id="tab-files" class="tab-content flex-1 flex flex-col md:flex-row overflow-hidden">
         
         <!-- File Tree Sidebar -->
-        <div class="w-64 flex flex-col shrink-0 border-r" style="background: var(--surface); border-color: var(--border);">
+        <div class="w-full md:w-64 max-h-56 md:max-h-none flex flex-col shrink-0 border-b md:border-b-0 md:border-r" style="background: var(--surface); border-color: var(--border);">
           <div class="px-3.5 py-2.5 border-b flex items-center justify-between" style="border-color: var(--border);">
             <span class="text-xs font-medium" style="color: var(--text-primary);">Файлы модели</span>
             <span class="text-[10px] font-mono" style="color: var(--text-muted);" id="file-count-badge">0 файлов</span>
@@ -237,11 +237,11 @@
         <div class="flex-1 flex flex-col overflow-hidden" style="background: var(--code-bg);">
           
           <!-- Code File Topbar -->
-          <div class="h-10 px-4 flex items-center justify-between shrink-0 border-b" style="background: var(--surface); border-color: var(--border);">
-            <div class="flex items-center gap-2 font-mono text-xs">
-              <span class="font-semibold" style="color: var(--text-primary);" id="active-filename">SYNTH_001.DATA</span>
+          <div class="min-h-10 py-1.5 px-4 flex flex-wrap items-center justify-between gap-2 shrink-0 border-b" style="background: var(--surface); border-color: var(--border);">
+            <div class="flex items-center gap-2 font-mono text-xs min-w-0">
+              <span class="font-semibold truncate" style="color: var(--text-primary);" id="active-filename">-</span>
               <span style="color: var(--text-muted);">|</span>
-              <span style="color: var(--text-secondary);" id="active-file-stats">- строк · - KB</span>
+              <span class="shrink-0" style="color: var(--text-secondary);" id="active-file-stats">- строк · - KB</span>
             </div>
 
             <div class="flex items-center gap-2">
@@ -269,7 +269,7 @@
 
       <!-- TAB: 2D RESERVOIR SLICES -->
       <div id="tab-reservoir" class="tab-content hidden flex-1 p-4 overflow-y-auto custom-scrollbar flex flex-col gap-4">
-        <div class="grid grid-cols-2 gap-4">
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
           <!-- Base Model -->
           <div class="rounded border p-3 flex flex-col" style="background: var(--surface-panel); border-color: var(--border);">
             <div class="flex items-center justify-between mb-2">
@@ -303,26 +303,26 @@
 
       <!-- TAB: QC & VARIOGRAMS -->
       <div id="tab-qc" class="tab-content hidden flex-1 p-4 overflow-y-auto custom-scrollbar flex flex-col gap-4">
-        <div class="grid grid-cols-4 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div class="rounded border p-3" style="background: var(--surface-panel); border-color: var(--border);">
             <div class="text-[11px]" style="color: var(--text-muted);">QC Оценка</div>
-            <div class="text-xl font-semibold font-mono mt-1" style="color: var(--text-primary);" id="qc-score-val">100 / 100</div>
+            <div class="text-xl font-semibold font-mono mt-1" style="color: var(--text-primary);" id="qc-score-val">-</div>
           </div>
           <div class="rounded border p-3" style="background: var(--surface-panel); border-color: var(--border);">
             <div class="text-[11px]" style="color: var(--text-muted);">Связность по Z</div>
-            <div class="text-xl font-semibold font-mono mt-1" style="color: var(--text-primary);" id="qc-z-val">Норма</div>
+            <div class="text-xl font-semibold font-mono mt-1" style="color: var(--text-primary);" id="qc-z-val">-</div>
           </div>
           <div class="rounded border p-3" style="background: var(--surface-panel); border-color: var(--border);">
             <div class="text-[11px]" style="color: var(--text-muted);">Корреляция пористости и проницаемости</div>
-            <div class="text-xl font-semibold font-mono mt-1" style="color: var(--text-primary);" id="qc-petro-val">0.91</div>
+            <div class="text-xl font-semibold font-mono mt-1" style="color: var(--text-primary);" id="qc-petro-val">-</div>
           </div>
           <div class="rounded border p-3" style="background: var(--surface-panel); border-color: var(--border);">
             <div class="text-[11px]" style="color: var(--text-muted);">Анизотропия Kz/Kh</div>
-            <div class="text-xl font-semibold font-mono mt-1" style="color: var(--text-primary);" id="qc-aniso-val">0.20</div>
+            <div class="text-xl font-semibold font-mono mt-1" style="color: var(--text-primary);" id="qc-aniso-val">-</div>
           </div>
         </div>
 
-        <div class="grid grid-cols-2 gap-4">
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
           <div class="rounded border p-3" style="background: var(--surface-panel); border-color: var(--border);">
             <div class="text-xs font-medium mb-2" style="color: var(--text-primary);">3D Вариограммы</div>
             <div id="plot-variogram" class="w-full h-80 rounded border" style="background: var(--surface); border-color: var(--border);"></div>
@@ -337,7 +337,7 @@
 
       <!-- TAB: PRODUCTION CURVES -->
       <div id="tab-flow" class="tab-content hidden flex-1 p-4 overflow-y-auto custom-scrollbar flex flex-col gap-4">
-        <div class="grid grid-cols-2 gap-4">
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
           <div class="rounded border p-3" style="background: var(--surface-panel); border-color: var(--border);">
             <div class="text-xs font-medium mb-2" style="color: var(--text-primary);">Дебит нефти месторождения (FOPR)</div>
             <div id="plot-fopr" class="w-full h-80 rounded border" style="background: var(--surface); border-color: var(--border);"></div>
@@ -354,6 +354,6 @@
 
   </div>
 
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>
