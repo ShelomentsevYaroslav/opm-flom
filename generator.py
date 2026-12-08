@@ -1,29 +1,97 @@
 """
-Batch Synthetic Reservoir Data Generator.
-Coordinates geostatistics, petrophysical co-simulation, Eclipse deck output,
-hydrodynamic simulations, and ML dataset packaging.
+Synthetic Ensemble Generator Module
+Generates ensembles of geologically realistic 3D synthetic reservoir models
+either from scratch (Cartesian Educational Builder) or from an existing Eclipse .DATA deck
+(built-in EX1 or user-uploaded .ZIP deck).
 """
 
 import csv
-from datetime import datetime
 import json
-from pathlib import Path
+import re
 import shutil
-from typing import Callable, Dict, List, Optional, Union
 import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple, Union
+
 import numpy as np
 
+from engine.deck_builder import (
+    MAX_WEB_CELLS,
+    compute_builder_grid,
+    generate_well_pattern,
+    parse_deck_simulation_params,
+    write_cartesian_deck,
+)
 from engine.deck_io import DeckParser
 from engine.geostats import GeostatisticalEngine
+from engine.opm_runner import OpmFlowRunner
 from engine.petrophysics import PetrophysicsEngine
 from engine.proxy_flow import ReservoirProxySimulator
-from engine.opm_runner import OpmFlowRunner
 from engine.validator import ReservoirValidator
+
+
+COLLECTOR_BUILDER_DEFAULTS: Dict[str, Dict[str, float]] = {
+    "carbonate": {"poro_mean": 0.14, "poro_std": 0.035, "perm_base_md": 65.0, "aniso_z": 0.15},
+    "sandstone": {"poro_mean": 0.22, "poro_std": 0.040, "perm_base_md": 240.0, "aniso_z": 0.25},
+    "shaly": {"poro_mean": 0.11, "poro_std": 0.030, "perm_base_md": 22.0, "aniso_z": 0.08},
+}
+
+
+def _copy_deck_tree(src_dir: Path, dst_dir: Path) -> None:
+    """Safely copy regular files/directories of a deck folder without following symlinks."""
+    src_root = src_dir.resolve()
+    dst_root = dst_dir.resolve()
+    for item in src_root.rglob("*"):
+        if item.is_symlink():
+            continue
+        if "__MACOSX" in item.parts or any(p.startswith(".") for p in item.relative_to(src_root).parts):
+            continue
+        rel = item.relative_to(src_root)
+        target = dst_root / rel
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif item.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+
+
+def _locate_property_includes(master_data_path: Path, meta: Dict) -> Dict[str, Path]:
+    """Map PORO/PERMX/PERMY/PERMZ/NTG to relative include paths inside master_data_path.parent."""
+    base_dir = master_data_path.parent.resolve()
+    mapping: Dict[str, Path] = {}
+    target_kws = ("PORO", "PERMX", "PERMY", "PERMZ", "NTG")
+
+    for inc_rel in meta.get("includes", []):
+        resolved = DeckParser.resolve_include_path(base_dir, inc_rel)
+        if not resolved or not resolved.is_file():
+            continue
+        try:
+            r_res = resolved.resolve()
+            if not r_res.is_relative_to(base_dir):
+                continue
+        except ValueError:
+            continue
+
+        rel_to_base = r_res.relative_to(base_dir)
+        head_text = r_res.read_text(encoding="utf-8", errors="ignore")[:4000].upper()
+        # Strip -- comment lines before matching keyword
+        head_clean = re.sub(r"--[^\n]*", "", head_text)
+        tokens = head_clean.split()
+        if tokens and tokens[0] in target_kws:
+            mapping[tokens[0]] = rel_to_base
+            continue
+        for kw in target_kws:
+            if kw in r_res.stem.upper() and kw not in mapping:
+                mapping[kw] = rel_to_base
+
+    return mapping
 
 
 class SyntheticDataGenerator:
     """
     High-level generator orchestrating the creation of synthetic reservoir ensembles.
+    Supports both Deck-Perturbation mode and Scratch Cartesian Builder mode.
     """
 
     def __init__(self, base_model_path: Optional[Union[str, Path]] = None):
@@ -33,10 +101,23 @@ class SyntheticDataGenerator:
             self.base_model_path = primary.resolve() if primary.is_file() else fallback.resolve()
         else:
             self.base_model_path = Path(base_model_path).resolve()
-        if not self.base_model_path.is_file():
-            raise FileNotFoundError(f"Baseline model not found: {self.base_model_path}")
-        self.base_model = DeckParser.load_reservoir_model(self.base_model_path)
-        self.calibration = PetrophysicsEngine.calibrate_from_model(self.base_model["properties"])
+
+        self.base_model = None
+        self.calibration = {
+            "slope": 6.5,
+            "intercept": 0.9,
+            "residual_std": 0.15,
+            "anisotropy_y": 0.85,
+            "anisotropy_z": 0.20,
+            "ntg_mean": 0.85,
+            "ntg_poro_corr": 0.6,
+        }
+        self.deck_sim_params: Optional[Dict] = None
+
+        if self.base_model_path.is_file():
+            self.base_model = DeckParser.load_reservoir_model(self.base_model_path)
+            self.calibration = PetrophysicsEngine.calibrate_from_model(self.base_model["properties"])
+            self.deck_sim_params = parse_deck_simulation_params(self.base_model_path)
 
     def generate_ensemble(
         self,
@@ -52,44 +133,142 @@ class SyntheticDataGenerator:
         sim_engine: str = "proxy",  # 'proxy' | 'opm'
         base_seed: int = 42,
         output_dir: Optional[Union[str, Path]] = None,
-        progress_callback: Optional[Callable[[int, int, str], None]] = None
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        # Submodule mode & builder options
+        mode: str = "deck",  # 'builder' | 'deck'
+        domain_x_m: float = 1000.0,
+        domain_y_m: float = 1000.0,
+        domain_z_m: float = 10.0,
+        dxy_m: float = 50.0,
+        dz_mode: str = "single",  # 'single' | '0.4' | '0.2' | '0.1'
+        oil_viscosity: float = 2.5,
+        oil_density: float = 840.0,
+        initial_pressure: float = 250.0,
+        well_pattern: str = "five_spot",
+        collector_preset: str = "sandstone",
+        source_model_label: Optional[str] = None,
+        max_cells: int = MAX_WEB_CELLS,
     ) -> Dict:
         """
         Generates N synthetic reservoir realizations with dynamic simulation and ML packaging.
         """
         if sim_engine not in {"proxy", "opm"}:
             raise ValueError(f"Unsupported sim_engine: {sim_engine}")
+        if mode not in {"builder", "deck"}:
+            raise ValueError(f"Unsupported mode: {mode}")
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         unique_id = uuid.uuid4().hex[:6]
         target_dir = Path(output_dir or f"output/ensemble_{timestamp}_{unique_id}").resolve()
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        dimens = self.base_model["dimens"]  # (Nx, Ny, Nz)
-        nz, ny, nx = dimens[2], dimens[1], dimens[0]
-        base_poro = self.base_model["properties"].get("PORO")
-        if base_poro is None:
-            base_poro = np.full((nz, ny, nx), 0.18)
+        if mode == "builder":
+            grid = compute_builder_grid(domain_x_m, domain_y_m, domain_z_m, dxy_m, dz_mode)
+            nx, ny, nz = int(grid["nx"]), int(grid["ny"]), int(grid["nz"])
+            if nx * ny * nz > max_cells:
+                raise ValueError(
+                    f"Сетка {nx}×{ny}×{nz} ({nx * ny * nz} ячеек) превышает допустимый лимит {max_cells}. "
+                    "Увеличьте размер ячейки по горизонтали/вертикали или уменьшите толщину пласта."
+                )
+            dimens = (nx, ny, nz)
+            dx, dy, dz = float(grid["dx"]), float(grid["dy"]), float(grid["dz"])
 
-        # Always keep proxy simulator available (also used as fallback if OPM Flow is unavailable)
-        proxy_sim = ReservoirProxySimulator(dimens=dimens)
+            coll = COLLECTOR_BUILDER_DEFAULTS.get(collector_preset, COLLECTOR_BUILDER_DEFAULTS["sandstone"])
+            poro_mean = coll["poro_mean"]
+            poro_std = coll["poro_std"]
+            perm_base = coll["perm_base_md"]
+            slope = 6.5
+            calibration = {
+                "slope": slope,
+                "intercept": float(np.log10(max(1.0, perm_base)) - slope * poro_mean),
+                "residual_std": 0.14,
+                "anisotropy_y": 0.85,
+                "anisotropy_z": float(aniso_z if aniso_z is not None else coll["aniso_z"]),
+                "ntg_mean": 0.85,
+                "ntg_poro_corr": 0.65,
+            }
+
+            # Gentle spatial structural trend for educational baseline field
+            x_lin = np.linspace(-0.015, 0.015, nx)
+            y_lin = np.linspace(-0.012, 0.012, ny)
+            z_lin = np.linspace(0.01, -0.01, nz) if nz > 1 else np.array([0.0])
+            ZZ, YY, XX = np.meshgrid(z_lin, y_lin, x_lin, indexing="ij")
+            base_poro = np.clip(poro_mean + XX + YY + ZZ, 0.03, 0.36)
+
+            wells = generate_well_pattern(nx, ny, nz, pattern=well_pattern, initial_pressure=initial_pressure)
+            used_oil_viscosity = float(oil_viscosity)
+            used_oil_density = float(oil_density)
+            used_initial_pressure = float(initial_pressure)
+            prop_inc_map: Dict[str, Path] = {}
+        else:
+            if self.base_model is None or not self.base_model_path.is_file():
+                raise FileNotFoundError(f"Baseline model not found: {self.base_model_path}")
+
+            dimens = tuple(int(v) for v in self.base_model["dimens"])
+            nx, ny, nz = dimens[0], dimens[1], dimens[2]
+            if nx * ny * nz > max_cells:
+                raise ValueError(
+                    f"Загруженная сетка {nx}×{ny}×{nz} ({nx * ny * nz} ячеек) превышает лимит {max_cells}."
+                )
+            base_poro = self.base_model["properties"].get("PORO")
+            if base_poro is None:
+                base_poro = np.full((nz, ny, nx), 0.18)
+
+            calibration = self.calibration
+            sim_p = self.deck_sim_params or {}
+            dx = float(sim_p.get("dx", 50.0))
+            dy = float(sim_p.get("dy", 50.0))
+            dz = float(sim_p.get("dz", 5.0))
+            used_oil_density = float(sim_p.get("oil_density", 719.0))
+            used_oil_viscosity = float(sim_p.get("oil_viscosity", 1.2))
+            used_initial_pressure = float(sim_p.get("initial_pressure", 276.0))
+            wells = sim_p.get("wells") or None
+            prop_inc_map = _locate_property_includes(self.base_model_path, self.base_model["meta"])
+
+        effective_rz = 1.0 if nz == 1 else float(rz)
+
+        proxy_sim = ReservoirProxySimulator(
+            dimens=dimens,
+            dx=dx,
+            dy=dy,
+            dz=dz,
+            initial_pressure=used_initial_pressure,
+            oil_viscosity=used_oil_viscosity,
+        )
 
         ensemble_meta = {
             "created_at": datetime.now().isoformat(),
+            "mode": mode,
+            "source_label": source_model_label or ("Учебный конструктор" if mode == "builder" else self.base_model_path.name),
             "n_models": n_models,
-            "dimens": dimens,
+            "dimens": list(dimens),
+            "cell_size_m": {"dx": round(dx, 3), "dy": round(dy, 3), "dz": round(dz, 3)},
+            "domain_m": {
+                "x": round(nx * dx, 1),
+                "y": round(ny * dy, 1),
+                "z": round(nz * dz, 2),
+            },
+            "fluid": {
+                "oil_viscosity": round(used_oil_viscosity, 3),
+                "oil_density": round(used_oil_density, 2),
+                "initial_pressure": round(used_initial_pressure, 2),
+            },
+            "well_pattern": well_pattern if mode == "builder" else "deck_wells",
+            "wells": wells if wells is not None else ReservoirProxySimulator.DEFAULT_WELLS,
             "parameters": {
-                "rx": rx, "ry": ry, "rz": rz,
+                "rx": rx,
+                "ry": ry,
+                "rz": effective_rz,
                 "variogram_type": variogram_type,
                 "perturbation_fraction": perturbation_fraction,
                 "corr_factor": corr_factor,
-                "aniso_z": aniso_z or self.calibration.get("anisotropy_z", 0.2),
-                "sim_engine": sim_engine
+                "aniso_z": aniso_z or calibration.get("anisotropy_z", 0.2),
+                "sim_engine": sim_engine,
+                "collector_preset": collector_preset,
             },
-            "models": []
+            "models": [],
         }
 
-        # Data collection for ML numpy export
         cube_poro = []
         cube_permx = []
         cube_permy = []
@@ -99,6 +278,11 @@ class SyntheticDataGenerator:
         curve_fwpr = []
         curve_fwct = []
         csv_rows = []
+
+        builder_steps = None
+        if mode == "builder":
+            step_days = float(max(30, min(240, int(round((domain_x_m * domain_y_m) / 8000.0 / 30.0) * 30))))
+            builder_steps = [step_days * m for m in range(1, 25)]
 
         for i in range(1, n_models + 1):
             seed = base_seed + i * 17
@@ -111,54 +295,81 @@ class SyntheticDataGenerator:
             inc_dir = model_dir / "LIBRARY_OF_MODULS"
             inc_dir.mkdir(parents=True, exist_ok=True)
 
-            # 1. Geostatistical Porosity generation with 3D continuity (Rx, Ry, Rz)
-            synth_poro = GeostatisticalEngine.perturb_reservoir_property(
-                base_array=base_poro,
-                perturbation_fraction=perturbation_fraction,
-                rx=rx,
-                ry=ry,
-                rz=rz,
-                variogram_type=variogram_type,
-                seed=seed,
-                min_val=0.01,
-                max_val=0.40
-            )
+            # 1. Geostatistical Porosity generation
+            if mode == "builder":
+                grf = GeostatisticalEngine.generate_gaussian_random_field_3d(
+                    shape=(nz, ny, nx),
+                    rx=rx,
+                    ry=ry,
+                    rz=effective_rz,
+                    variogram_type=variogram_type,
+                    seed=seed,
+                )
+                coll = COLLECTOR_BUILDER_DEFAULTS.get(collector_preset, COLLECTOR_BUILDER_DEFAULTS["sandstone"])
+                amp = coll["poro_std"] * (0.55 + 1.4 * perturbation_fraction)
+                synth_poro = np.clip(base_poro + amp * grf, 0.02, 0.40)
+            else:
+                synth_poro = GeostatisticalEngine.perturb_reservoir_property(
+                    base_array=base_poro,
+                    perturbation_fraction=perturbation_fraction,
+                    rx=rx,
+                    ry=ry,
+                    rz=effective_rz,
+                    variogram_type=variogram_type,
+                    seed=seed,
+                    min_val=0.01,
+                    max_val=0.40,
+                )
 
             # 2. Petrophysical Co-Simulation
             synth_props = PetrophysicsEngine.cosimulate_properties(
                 synthetic_poro=synth_poro,
-                calibration=self.calibration,
+                calibration=calibration,
                 corr_factor=corr_factor,
                 aniso_z=aniso_z,
-                seed=seed + 7
+                seed=seed + 7,
             )
 
             # 3. Validation / QC
-            qc_report = ReservoirValidator.validate_property_set(synth_props, self.base_model["properties"])
+            baseline_props = self.base_model["properties"] if (mode == "deck" and self.base_model) else None
+            qc_report = ReservoirValidator.validate_property_set(synth_props, baseline_props)
 
-            # 4. Serialize Eclipse Include files (.INC)
-            DeckParser.write_property_inc(inc_dir / "EX1_PORO.inc", "PORO", synth_props["PORO"])
-            DeckParser.write_property_inc(inc_dir / "EX1_PERMX.inc", "PERMX", synth_props["PERMX"])
-            DeckParser.write_property_inc(inc_dir / "EX1_PERMY.inc", "PERMY", synth_props["PERMY"])
-            DeckParser.write_property_inc(inc_dir / "EX1_PERMZ.inc", "PERMZ", synth_props["PERMZ"])
-            DeckParser.write_property_inc(inc_dir / "EX1_NTG.inc", "NTG", synth_props["NTG"])
+            # 4. Serialize Eclipse Deck (.DATA + .INC)
+            if mode == "builder":
+                for kw in ("PORO", "PERMX", "PERMY", "PERMZ", "NTG"):
+                    DeckParser.write_property_inc(inc_dir / f"{model_id}_{kw}.inc", kw, synth_props[kw])
+                master_data_file = write_cartesian_deck(
+                    model_dir=model_dir,
+                    model_name=model_id,
+                    dimens=dimens,
+                    dx=dx,
+                    dy=dy,
+                    dz=dz,
+                    oil_density=used_oil_density,
+                    oil_viscosity=used_oil_viscosity,
+                    initial_pressure=used_initial_pressure,
+                    wells=wells,
+                )
+            else:
+                _copy_deck_tree(self.base_model_path.parent, model_dir)
+                # Overwrite detected include files (for EX1 or arbitrary uploaded deck)
+                for kw in ("PORO", "PERMX", "PERMY", "PERMZ", "NTG"):
+                    if kw in prop_inc_map:
+                        out_inc = model_dir / prop_inc_map[kw]
+                    else:
+                        out_inc = inc_dir / f"EX1_{kw}.inc"
+                    DeckParser.write_property_inc(out_inc, kw, synth_props[kw])
 
-            # Copy remaining static modular includes (GRID, PVT, SCHEDULE)
-            base_lib = self.base_model_path.parent / "LIBRARY_OF_MODULS"
-            if base_lib.is_dir():
-                for item in base_lib.iterdir():
-                    dst = inc_dir / item.name
-                    if not dst.exists():
-                        shutil.copy2(item, dst)
+                master_data_file = model_dir / f"{model_id}.DATA"
+                base_text = self.base_model_path.read_text(encoding="utf-8", errors="ignore")
+                base_text = base_text.replace("SCHEDULE.SCH", "SCHEDULRE.SCH") if (inc_dir / "SCHEDULRE.SCH").exists() else base_text
+                base_text = base_text.replace("EX1 - FIRST TUTORIAL FOR SCHEDULE", f"SYNTHETIC MODEL {model_id} (Seed {seed})")
+                master_data_file.write_text(base_text, encoding="utf-8")
 
-            # Write master .DATA file
-            master_data_file = model_dir / f"{model_id}.DATA"
-            # Read base master, replace title
-            base_text = self.base_model_path.read_text(encoding="utf-8", errors="ignore")
-            # Ensure correct schedule include reference
-            base_text = base_text.replace("SCHEDULE.SCH", "SCHEDULRE.SCH")
-            base_text = base_text.replace("EX1 - FIRST TUTORIAL FOR SCHEDULE", f"SYNTHETIC MODEL {model_id} (Seed {seed})")
-            master_data_file.write_text(base_text, encoding="utf-8")
+                # Remove duplicate original .DATA file in model_dir if different name
+                orig_copy = model_dir / self.base_model_path.name
+                if orig_copy.exists() and orig_copy.resolve() != master_data_file.resolve():
+                    orig_copy.unlink()
 
             # 5. Hydrodynamic Simulation
             sim_results = None
@@ -169,14 +380,16 @@ class SyntheticDataGenerator:
                     if not opm_res["success"]:
                         actual_engine = "proxy"
                         sim_results = proxy_sim.simulate(
-                            synth_props["PORO"], synth_props["PERMX"], synth_props["PERMY"], synth_props["PERMZ"]
+                            synth_props["PORO"], synth_props["PERMX"], synth_props["PERMY"], synth_props["PERMZ"],
+                            timesteps_days=builder_steps, wells=wells,
                         )
                     else:
                         sim_results = {"engine": "opm", "details": opm_res}
                 else:
                     actual_engine = "proxy"
                     sim_results = proxy_sim.simulate(
-                        synth_props["PORO"], synth_props["PERMX"], synth_props["PERMY"], synth_props["PERMZ"]
+                        synth_props["PORO"], synth_props["PERMX"], synth_props["PERMY"], synth_props["PERMZ"],
+                        timesteps_days=builder_steps, wells=wells,
                     )
 
             # Store in ML ensemble arrays
@@ -194,29 +407,32 @@ class SyntheticDataGenerator:
                 curve_fwpr.append(fwpr_vals)
                 curve_fwct.append(fwct_vals)
 
-                for t_idx, (t_d, fo, fw, fwct) in enumerate(zip(sim_results["time_days"], fopr_vals, fwpr_vals, fwct_vals)):
-                    csv_rows.append({
-                        "model_id": model_id,
-                        "time_days": t_d,
-                        "fopr": fo,
-                        "fwpr": fw,
-                        "fwct": fwct,
-                        "mean_poro": round(float(np.mean(synth_props["PORO"])), 4),
-                        "mean_permx": round(float(np.mean(synth_props["PERMX"])), 2)
-                    })
+                for t_d, fo, fw, fwct in zip(sim_results["time_days"], fopr_vals, fwpr_vals, fwct_vals):
+                    csv_rows.append(
+                        {
+                            "model_id": model_id,
+                            "time_days": t_d,
+                            "fopr": fo,
+                            "fwpr": fw,
+                            "fwct": fwct,
+                            "mean_poro": round(float(np.mean(synth_props["PORO"])), 4),
+                            "mean_permx": round(float(np.mean(synth_props["PERMX"])), 2),
+                        }
+                    )
 
-            # Record model metadata (store relative identifiers, never expose server filesystem paths)
-            ensemble_meta["models"].append({
-                "model_id": model_id,
-                "seed": seed,
-                "dir": model_id,
-                "data_file": f"{model_id}.DATA",
-                "qc": qc_report,
-                "simulation": {
-                    "completed": sim_results is not None,
-                    "engine": actual_engine
+            ensemble_meta["models"].append(
+                {
+                    "model_id": model_id,
+                    "seed": seed,
+                    "dir": model_id,
+                    "data_file": f"{model_id}.DATA",
+                    "qc": qc_report,
+                    "simulation": {
+                        "completed": sim_results is not None,
+                        "engine": actual_engine,
+                    },
                 }
-            })
+            )
 
         # 6. Save ML Artifacts (.npz and .csv)
         npz_path = target_dir / "dataset_ml_features_targets.npz"
@@ -229,7 +445,7 @@ class SyntheticDataGenerator:
             ntg=np.array(cube_ntg, dtype=np.float32),
             fopr=np.array(curve_fopr, dtype=np.float32) if curve_fopr else np.array([]),
             fwpr=np.array(curve_fwpr, dtype=np.float32) if curve_fwpr else np.array([]),
-            fwct=np.array(curve_fwct, dtype=np.float32) if curve_fwct else np.array([])
+            fwct=np.array(curve_fwct, dtype=np.float32) if curve_fwct else np.array([]),
         )
 
         csv_path = target_dir / "summary_production_curves.csv"
@@ -240,7 +456,6 @@ class SyntheticDataGenerator:
                 writer.writeheader()
                 writer.writerows(csv_rows)
 
-        # Save Manifest JSON
         manifest_path = target_dir / "manifest.json"
         manifest_path.write_text(json.dumps(ensemble_meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -251,7 +466,7 @@ class SyntheticDataGenerator:
             "npz_dataset": str(npz_path),
             "csv_dataset": str(csv_path) if csv_rows else None,
             "n_generated": n_models,
-            "models": ensemble_meta["models"]
+            "models": ensemble_meta["models"],
         }
 
         if progress_callback:

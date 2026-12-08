@@ -138,8 +138,12 @@ class GeostatisticalEngine:
             axis = 0
             n_max = nz
 
+        if n_max < 2:
+            return np.array([], dtype=int), np.array([], dtype=float)
+
         if max_lag is None:
             max_lag = max(1, n_max // 2)
+        max_lag = min(max_lag, n_max - 1)
 
         lags = np.arange(1, max_lag + 1)
         gamma = []

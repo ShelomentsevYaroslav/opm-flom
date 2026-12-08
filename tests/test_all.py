@@ -177,6 +177,109 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
         deck_txt = Path("data/baseline_deck/HEAD_OF_MODEL_1.DATA").read_text(encoding="utf-8")
         self.assertIn("\nMETRIC\n", deck_txt.replace("\r\n", "\n"))
 
+    def test_builder_single_layer_and_well_patterns(self):
+        import tempfile
+        from engine.deck_builder import compute_builder_grid, generate_well_pattern, parse_deck_simulation_params
+
+        g = compute_builder_grid(1000.0, 1000.0, 4.0, 100.0, "single")
+        self.assertEqual((g["nx"], g["ny"], g["nz"]), (10, 10, 1))
+        self.assertEqual(g["total_cells"], 100)
+
+        g_cm = compute_builder_grid(1000.0, 1000.0, 2.0, 100.0, "0.2")
+        self.assertEqual((g_cm["nx"], g_cm["ny"], g_cm["nz"]), (10, 10, 10))
+
+        for pat in ("five_spot", "inverted_five_spot", "line_drive", "peripheral"):
+            wells = generate_well_pattern(10, 10, 1, pattern=pat, initial_pressure=200.0)
+            self.assertGreaterEqual(len(wells), 4)
+            self.assertTrue(any(w["type"] == "INJ" for w in wells))
+            self.assertTrue(any(w["type"] == "PROD" for w in wells))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gen = SyntheticDataGenerator()
+            res = gen.generate_ensemble(
+                mode="builder",
+                domain_x_m=1000.0,
+                domain_y_m=1000.0,
+                domain_z_m=10.0,
+                dxy_m=100.0,
+                dz_mode="single",
+                oil_viscosity=3.5,
+                oil_density=860.0,
+                initial_pressure=220.0,
+                well_pattern="line_drive",
+                collector_preset="carbonate",
+                n_models=2,
+                output_dir=tmpdir,
+                run_simulation=True,
+            )
+            self.assertTrue(res["success"])
+            self.assertEqual(res["n_generated"], 2)
+            qc = res["models"][0]["qc"]
+            self.assertEqual(qc["metrics"]["variogram"]["vertical_continuity"], "SINGLE_LAYER")
+
+            data_file = Path(tmpdir) / "SYNTH_001" / "SYNTH_001.DATA"
+            parsed = parse_deck_simulation_params(data_file)
+            self.assertEqual(parsed["dimens"], (10, 10, 1))
+            self.assertAlmostEqual(parsed["oil_density"], 860.0, delta=1.0)
+            self.assertAlmostEqual(parsed["initial_pressure"], 220.0, delta=1.0)
+            self.assertEqual(len(parsed["wells"]), 6)
+
+    def test_zip_upload_security_and_builder_api(self):
+        import io
+        import zipfile
+        from fastapi.testclient import TestClient
+        from web.app import app
+
+        with TestClient(app) as client:
+            # 1. Cell limit guard on builder generate
+            r_big = client.post(
+                "/api/generate",
+                json={
+                    "mode": "builder",
+                    "domain_x_m": 2000.0,
+                    "domain_y_m": 2000.0,
+                    "domain_z_m": 15.0,
+                    "dxy_m": 25.0,
+                    "dz_mode": "0.1",
+                    "n_models": 1,
+                },
+            )
+            self.assertEqual(r_big.status_code, 400)
+
+            # 2. Zip-Slip rejection on upload
+            slip_buf = io.BytesIO()
+            with zipfile.ZipFile(slip_buf, "w") as zf:
+                zf.writestr("../../evil.DATA", "DIMENS\n 4 4 1 /\n")
+            slip_buf.seek(0)
+            r_slip = client.post(
+                "/api/upload-model",
+                files={"file": ("evil.zip", slip_buf.getvalue(), "application/zip")},
+            )
+            self.assertEqual(r_slip.status_code, 400)
+
+            # 3. Valid custom ZIP upload
+            good_buf = io.BytesIO()
+            with zipfile.ZipFile(good_buf, "w") as zf:
+                zf.writestr(
+                    "TEST.DATA",
+                    "RUNSPEC\nDIMENS\n 5 5 2 /\nGRID\nDX\n 50*50.0 /\nDY\n 50*50.0 /\nDZ\n 50*2.0 /\n"
+                    "INCLUDE\n 'PORO.INC' /\nINCLUDE\n 'PERMX.INC' /\nEND\n",
+                )
+                zf.writestr("PORO.INC", "PORO\n 50*0.22 /\n")
+                zf.writestr("PERMX.INC", "PERMX\n 50*150.0 /\n")
+            good_buf.seek(0)
+
+            import time
+            time.sleep(2.1)
+            r_up = client.post(
+                "/api/upload-model",
+                files={"file": ("custom_model.zip", good_buf.getvalue(), "application/zip")},
+            )
+            self.assertEqual(r_up.status_code, 200)
+            up_meta = r_up.json()
+            self.assertEqual(up_meta["dimens"], [5, 5, 2])
+            self.assertIn("upload_id", up_meta)
+
 
 if __name__ == "__main__":
     unittest.main()

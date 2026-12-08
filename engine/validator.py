@@ -67,31 +67,44 @@ class ReservoirValidator:
             else:
                 report["checks"]["permx_bounds"] = "PASS"
 
-        # 2. Vertical vs Lateral Geostatistical Continuity (The key problem from correspondence)
-        if poro is not None and poro.shape[0] > 1:
-            lags_z, gz = GeostatisticalEngine.compute_experimental_variogram(poro, "z")
-            lags_x, gx = GeostatisticalEngine.compute_experimental_variogram(poro, "x")
+        # 2. Vertical vs Lateral Geostatistical Continuity
+        if poro is not None:
             var_total = float(np.var(poro))
+            lags_x, gx = GeostatisticalEngine.compute_experimental_variogram(poro, "x")
+            lags_y, gy = GeostatisticalEngine.compute_experimental_variogram(poro, "y")
 
-            if var_total > 1e-6 and len(gz) > 0 and len(gx) > 0:
-                # Normalized semivariance at lag 1
-                ratio_z1 = float(gz[0] / var_total)
+            if poro.shape[0] > 1:
+                lags_z, gz = GeostatisticalEngine.compute_experimental_variogram(poro, "z")
+                if var_total > 1e-6 and len(gz) > 0 and len(gx) > 0:
+                    ratio_z1 = float(gz[0] / var_total)
+                    ratio_x1 = float(gx[0] / var_total)
+                    ratio_y1 = float(gy[0] / var_total) if len(gy) > 0 else ratio_x1
+
+                    report["metrics"]["variogram"] = {
+                        "z_lag1_ratio": round(ratio_z1, 3),
+                        "x_lag1_ratio": round(ratio_x1, 3),
+                        "y_lag1_ratio": round(ratio_y1, 3),
+                        "vertical_continuity": "PRESERVED" if ratio_z1 < 0.70 else "WEAK_OR_INDEPENDENT",
+                    }
+
+                    if ratio_z1 >= 0.85:
+                        report["warnings"].append(
+                            f"Vertical correlation is very weak (gamma_z/var = {ratio_z1:.2f}). "
+                            "Layers may be physically disconnected."
+                        )
+                        report["score"] -= 15
+                    else:
+                        report["checks"]["vertical_continuity"] = "PASS"
+            elif var_total > 1e-6 and len(gx) > 0:
                 ratio_x1 = float(gx[0] / var_total)
-
+                ratio_y1 = float(gy[0] / var_total) if len(gy) > 0 else ratio_x1
                 report["metrics"]["variogram"] = {
-                    "z_lag1_ratio": round(ratio_z1, 3),
+                    "z_lag1_ratio": None,
                     "x_lag1_ratio": round(ratio_x1, 3),
-                    "vertical_continuity": "PRESERVED" if ratio_z1 < 0.70 else "WEAK_OR_INDEPENDENT"
+                    "y_lag1_ratio": round(ratio_y1, 3),
+                    "vertical_continuity": "SINGLE_LAYER",
                 }
-
-                if ratio_z1 >= 0.85:
-                    report["warnings"].append(
-                        f"Vertical correlation is very weak (gamma_z/var = {ratio_z1:.2f}). "
-                        "Layers may be physically disconnected."
-                    )
-                    report["score"] -= 15
-                else:
-                    report["checks"]["vertical_continuity"] = "PASS"
+                report["checks"]["vertical_continuity"] = "PASS"
 
         # 3. Petro-Physical Cross-Correlation Check (Poro vs PermX)
         if poro is not None and permx is not None:

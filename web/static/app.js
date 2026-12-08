@@ -1,1011 +1,1418 @@
 /**
- * OPM-Synth Studio Frontend Application.
- * Interactive Reservoir Explorer & Deck Inspector.
+ * SynthFlowGen Frontend Application
+ * - Landing view with dynamic animated 3D reservoir preview
+ * - Light theme by default
+ * - Submodule 1 (Educational Cartesian Builder) + Submodule 2 (EX1 / .ZIP Deck Upload)
+ * - Contextual toolbar selectors, 5-tab workspace (3D -> 2D -> QC -> Flow -> Files)
  */
 
-const STATE = {
-  activeTab: "tab-files",
-  activeProperty: "PORO",
-  activeLayer: 1,
-  nz: 6,
-  activeEnsemble: null,
-  activeModel: null,
-  activeFileRelPath: null,
-  filesList: [],
+const THEME_KEY = 'synthflowgen_theme';
+const BASE_PATH = window.location.pathname.endsWith('/')
+  ? window.location.pathname
+  : window.location.pathname.replace(/\/[^/]*$/, '/');
+
+function apiUrl(path) {
+  return BASE_PATH + path.replace(/^\//, '');
+}
+
+const state = {
+  theme: 'light',
+  mode: 'builder', // 'builder' | 'deck'
+  deckSource: 'ex1', // 'ex1' | 'upload'
+  uploadedDeck: null,
+  maxWebCells: 20000,
   ensembles: [],
-  system: null
+  activeEnsemble: null,
+  activeEnsembleMeta: null,
+  activeModel: 'SYNTH_001',
+  activeProperty: 'PORO',
+  layerK: 1,
+  maxLayers: 10,
+  activeTab: 'tab-3d',
+  activeFileRelPath: null,
+  isGenerating: false,
+  pollTimer: null,
+  systemInfo: null,
 };
 
-const CONTROLLERS = {
-  ensemble: null,
-  filesList: null,
-  fileContent: null,
-  reservoir: null,
-  mesh3d: null,
-  qc: null,
-  flow: null
-};
-
-let layerDebounceTimer = null;
-let isPollingGeneration = false;
-
-function apiUrl(path, params = {}) {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null) qs.set(k, String(v));
-  }
-  const query = qs.toString();
-  return query ? `${path}?${query}` : path;
+const controllers = {};
+function nextSignal(key) {
+  if (controllers[key]) controllers[key].abort();
+  controllers[key] = new AbortController();
+  return controllers[key].signal;
 }
 
-function nextSignal(domain) {
-  if (CONTROLLERS[domain]) {
-    CONTROLLERS[domain].abort();
-  }
-  CONTROLLERS[domain] = new AbortController();
-  return CONTROLLERS[domain].signal;
-}
-
-async function fetchJson(url, options = {}) {
-  const res = await fetch(url, options);
-  const contentType = res.headers.get("content-type") || "";
-  const body = contentType.includes("application/json")
-    ? await res.json().catch(() => null)
-    : null;
-
+async function fetchJson(path, options = {}) {
+  const res = await fetch(apiUrl(path), options);
   if (!res.ok) {
-    let msg = `Ошибка сервера (${res.status})`;
-    if (res.status === 429) msg = "Слишком много запросов. Подождите несколько секунд.";
-    else if (res.status === 409) msg = "Генерация уже выполняется.";
-    else if (res.status === 404) msg = "Запрошенные данные не найдены.";
-    else if (res.status === 400 || res.status === 422) msg = "Некорректные параметры запроса.";
-    const err = new Error(msg);
-    err.status = res.status;
-    err.detail = body && typeof body === "object" ? body.detail : null;
-    throw err;
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errData = await res.json();
+      if (errData && errData.detail) detail = errData.detail;
+    } catch (_) {
+      // ignore non-json errors
+    }
+    throw new Error(detail);
   }
-  return body;
+  return res.json();
 }
 
-async function downloadFromApi(url, fallbackFilename) {
-  const res = await fetch(url);
-  if (!res.ok) {
-    const msg = res.status === 429
-      ? "Слишком много запросов на скачивание. Подождите немного."
-      : `Не удалось скачать файл (${res.status})`;
-    throw new Error(msg);
-  }
-  const blob = await res.blob();
-  let filename = fallbackFilename;
-  const cd = res.headers.get("content-disposition") || "";
-  const m = cd.match(/filename\*?=(?:UTF-8''|")?([^";\r\n]+)"?/i);
-  if (m && m[1]) {
-    filename = decodeURIComponent(m[1]).replace(/[/\\]/g, "_");
-  }
-  const blobUrl = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = blobUrl;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+function isDarkTheme() {
+  return document.documentElement.classList.contains('dark');
 }
 
-function isDarkMode() {
-  return document.documentElement.classList.contains("dark");
-}
-
-function getPlotTheme() {
-  const dark = isDarkMode();
-  const gridCol = dark ? "#18181c" : "#f0f0f3";
-  const zeroCol = dark ? "#27272a" : "#e4e4e7";
+function getPlotlyColors() {
+  const dark = isDarkTheme();
   return {
-    paper_bgcolor: "rgba(0,0,0,0)",
-    plot_bgcolor: "rgba(0,0,0,0)",
-    font: { color: "#71717a", family: "Inter, -apple-system, sans-serif", size: 11 },
-    margin: { l: 64, r: 24, t: 38, b: 48 },
-    xaxis: { automargin: true, gridcolor: gridCol, zerolinecolor: zeroCol },
-    yaxis: { automargin: true, gridcolor: gridCol, zerolinecolor: zeroCol }
+    text: dark ? '#f4f4f5' : '#09090b',
+    muted: dark ? '#a1a1aa' : '#52525b',
+    grid: dark ? '#27272a' : '#e4e4e7',
+    zero: dark ? '#3f3f46' : '#d4d4d8',
+    paper: 'rgba(0,0,0,0)',
+    plot: 'rgba(0,0,0,0)',
+    colorscale: 'Viridis',
   };
 }
 
-function resizeVisiblePlots() {
-  const plotIds = ["plot-base-heatmap", "plot-synth-heatmap", "plot-3d-reservoir", "plot-variogram", "plot-crossplot", "plot-fopr", "plot-fwct"];
-  plotIds.forEach(id => {
-    const el = document.getElementById(id);
-    if (el && el.offsetParent !== null && window.Plotly?.Plots?.resize) {
-      try {
-        Plotly.Plots.resize(el);
-      } catch (_) {}
-    }
-  });
+function getWellPatternLabel(code) {
+  const map = {
+    five_spot: 'Пятиточечная',
+    inverted_five_spot: 'Обращённая пятиточечная',
+    line_drive: 'Линейно-рядная',
+    peripheral: 'Периметральная',
+    deck_wells: 'Скважины из модели',
+  };
+  return map[code] || code || '-';
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+// ==========================================
+// Initialization
+// ==========================================
+
+document.addEventListener('DOMContentLoaded', async () => {
   initTheme();
-  initUIEventListeners();
-  loadSystemStatus();
-  loadEnsemblesList();
+  initLandingCanvas();
+  bindEvents();
+  updateGridCalculation();
+  updateContextualToolbar();
+  await loadSystemInfo();
+  await loadEnsembles();
 });
 
+// ==========================================
+// Theme Management (Light by default)
+// ==========================================
+
 function initTheme() {
-  const saved = localStorage.getItem("theme");
-  if (saved === "light") {
-    document.documentElement.classList.remove("dark");
-    document.getElementById("theme-btn-label").innerText = "Темная тема";
-  } else {
-    document.documentElement.classList.add("dark");
-    document.getElementById("theme-btn-label").innerText = "Светлая тема";
-  }
+  const saved = localStorage.getItem(THEME_KEY);
+  const dark = saved === 'dark';
+  applyTheme(dark);
+}
+
+function applyTheme(dark) {
+  state.theme = dark ? 'dark' : 'light';
+  document.documentElement.classList.toggle('dark', dark);
+  localStorage.setItem(THEME_KEY, state.theme);
+  const label = dark ? 'Светлая тема' : 'Тёмная тема';
+  const btn1 = document.getElementById('btn-toggle-theme');
+  const btn2 = document.getElementById('btn-landing-theme');
+  if (btn1) btn1.textContent = label;
+  if (btn2) btn2.textContent = label;
 }
 
 function toggleTheme() {
-  const isDark = document.documentElement.classList.toggle("dark");
-  localStorage.setItem("theme", isDark ? "dark" : "light");
-  document.getElementById("theme-btn-label").innerText = isDark ? "Светлая тема" : "Темная тема";
-
-  if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
-  else if (STATE.activeTab === "tab-3d") render3DMesh();
-  else if (STATE.activeTab === "tab-qc") renderQcDiagnostic();
-  else if (STATE.activeTab === "tab-flow") renderFlowCurves();
+  applyTheme(!isDarkTheme());
+  const workspace = document.getElementById('workspace-view');
+  if (workspace && !workspace.classList.contains('hidden')) {
+    refreshActiveTabView();
+  }
 }
 
-function initUIEventListeners() {
-  document.getElementById("btn-toggle-theme").addEventListener("click", toggleTheme);
+// ==========================================
+// Landing Screen Animated Reservoir Canvas
+// ==========================================
 
-  document.querySelectorAll(".tab-btn").forEach(btn => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-      document.querySelectorAll(".tab-content").forEach(tc => tc.classList.add("hidden"));
+let landingAnimRaf = null;
+function initLandingCanvas() {
+  const canvas = document.getElementById('landing-canvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
 
-      btn.classList.add("active");
-      const tabId = btn.getAttribute("data-tab");
-      document.getElementById(tabId).classList.remove("hidden");
-      STATE.activeTab = tabId;
+  const NX = 12;
+  const NY = 12;
+  const NZ = 3;
+  let t = 0;
 
-      if (tabId === "tab-files") {
-        loadFileContent();
-      } else if (tabId === "tab-reservoir") {
-        renderReservoirViews().then(resizeVisiblePlots);
-      } else if (tabId === "tab-3d") {
-        render3DMesh().then(resizeVisiblePlots);
-      } else if (tabId === "tab-qc") {
-        renderQcDiagnostic().then(resizeVisiblePlots);
-      } else if (tabId === "tab-flow") {
-        renderFlowCurves().then(resizeVisiblePlots);
-      }
-    });
-  });
+  function valToColor(v) {
+    // Clean Viridis-inspired ramp (0..1)
+    const c = Math.max(0, Math.min(1, v));
+    const r = Math.round(68 + c * (253 - 68) * (c > 0.45 ? 1 : 0.35));
+    const g = Math.round(1 + c * 220);
+    const b = Math.round(110 + (1 - c) * 115 - c * 40);
+    return `rgb(${r},${g},${b})`;
+  }
 
-  window.addEventListener("resize", resizeVisiblePlots);
+  function isoProject(gx, gy, gz, cx, cy, tileW, tileH, layerGap) {
+    const sx = cx + (gx - gy) * (tileW * 0.5);
+    const sy = cy + (gx + gy) * (tileH * 0.5) - gz * layerGap;
+    return [sx, sy];
+  }
 
-  bindSlider("param-n-models", "val-n-models", v => `${v}`);
-  bindSlider("param-rx", "val-rx", v => `${parseFloat(v).toFixed(1)} ячеек`);
-  bindSlider("param-rz", "val-rz", v => `${parseFloat(v).toFixed(1)} слоев`);
-  bindSlider("param-perturb", "val-perturb", v => `${Math.round(v * 100)}%`);
-  bindSlider("param-corr", "val-corr", v => `${parseFloat(v).toFixed(2)}`);
-  bindSlider("param-aniso", "val-aniso", v => `${parseFloat(v).toFixed(2)}`);
-
-  document.getElementById("preset-selector").addEventListener("change", e => {
-    applyPreset(e.target.value);
-  });
-
-  document.getElementById("active-property").addEventListener("change", e => {
-    STATE.activeProperty = e.target.value;
-    if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
-    else if (STATE.activeTab === "tab-3d") render3DMesh();
-  });
-
-  const layerInput = document.getElementById("active-layer");
-  layerInput.addEventListener("input", e => {
-    STATE.activeLayer = parseInt(e.target.value, 10) || 1;
-    document.getElementById("active-layer-text").innerText = `${STATE.activeLayer} / ${STATE.nz}`;
-    if (STATE.activeTab === "tab-reservoir") {
-      clearTimeout(layerDebounceTimer);
-      layerDebounceTimer = setTimeout(() => renderReservoirViews(), 90);
+  function drawFrame() {
+    const landing = document.getElementById('landing-view');
+    if (landing && landing.classList.contains('hidden')) {
+      landingAnimRaf = null;
+      return;
     }
-  });
 
-  document.getElementById("active-model-select").addEventListener("change", e => {
-    STATE.activeModel = e.target.value || null;
-    loadModelFilesList();
-    if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
-    if (STATE.activeTab === "tab-3d") render3DMesh();
-    if (STATE.activeTab === "tab-qc") renderQcDiagnostic();
-    if (STATE.activeTab === "tab-flow") renderFlowCurves();
-  });
-
-  document.getElementById("ensemble-selector").addEventListener("change", e => {
-    STATE.activeEnsemble = e.target.value || null;
-    loadEnsembleModels(STATE.activeEnsemble);
-  });
-
-  document.getElementById("btn-generate").addEventListener("click", startBatchGeneration);
-
-  document.getElementById("btn-export-zip-top").addEventListener("click", async () => {
-    if (!STATE.activeEnsemble) return;
-    try {
-      const url = apiUrl("api/export-zip", { ensemble_id: STATE.activeEnsemble });
-      await downloadFromApi(url, `${STATE.activeEnsemble}.zip`);
-    } catch (err) {
-      alert(err.message);
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect.width));
+    const h = Math.max(240, Math.floor(rect.height));
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
     }
-  });
 
-  document.getElementById("btn-download-active-model-zip").addEventListener("click", async () => {
-    if (!STATE.activeEnsemble || !STATE.activeModel) return;
-    try {
-      const url = apiUrl("api/export-zip", {
-        ensemble_id: STATE.activeEnsemble,
-        model_id: STATE.activeModel
-      });
-      await downloadFromApi(url, `${STATE.activeModel}.zip`);
-    } catch (err) {
-      alert(err.message);
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    const dark = isDarkTheme();
+    const cx = w * 0.5;
+    const cy = h * 0.34;
+    const tileW = Math.min(w / (NX * 1.45), 26);
+    const tileH = tileW * 0.52;
+    const cellDepth = tileH * 0.85;
+    const layerGap = cellDepth * 1.05;
+
+    t += 0.022;
+    const seedPhase = Math.floor(t / 3.2) % 3;
+    const labelEl = document.getElementById('landing-anim-label');
+    if (labelEl) {
+      const titles = [
+        'Реализация #1 · Пористость (PORO)',
+        'Реализация #2 · Проницаемость (PERMX)',
+        'Реализация #3 · Обводнённость (SW)',
+      ];
+      labelEl.textContent = titles[seedPhase];
     }
-  });
 
-  document.getElementById("btn-download-single-file").addEventListener("click", async () => {
-    if (!STATE.activeEnsemble || !STATE.activeModel || !STATE.activeFileRelPath) return;
-    try {
-      const url = apiUrl("api/download-single-file", {
-        ensemble_id: STATE.activeEnsemble,
-        model_id: STATE.activeModel,
-        rel_path: STATE.activeFileRelPath
-      });
-      const fallback = STATE.activeFileRelPath.split("/").pop() || "deck.txt";
-      await downloadFromApi(url, fallback);
-    } catch (err) {
-      alert(err.message);
-    }
-  });
+    // Draw cells back-to-front (painter's algorithm)
+    for (let k = 0; k < NZ; k++) {
+      for (let j = 0; j < NY; j++) {
+        for (let i = 0; i < NX; i++) {
+          const wave =
+            0.5 +
+            0.25 * Math.sin(i * 0.45 + t + seedPhase * 1.1) +
+            0.2 * Math.cos(j * 0.42 - t * 0.7 + k * 0.6) +
+            0.12 * Math.sin((i + j) * 0.3 + t * 0.5);
+          const v = Math.max(0.05, Math.min(0.98, wave));
 
-  document.getElementById("btn-copy-code").addEventListener("click", async () => {
-    const code = document.getElementById("code-content").innerText;
-    const btnText = document.getElementById("copy-btn-text");
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(code);
-      } else {
-        const ta = document.createElement("textarea");
-        ta.value = code;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        ta.remove();
-      }
-      btnText.innerText = "Скопировано!";
-      setTimeout(() => { btnText.innerText = "Копировать"; }, 1500);
-    } catch (_) {
-      btnText.innerText = "Ошибка";
-      setTimeout(() => { btnText.innerText = "Копировать"; }, 1500);
-    }
-  });
-}
+          const [x0, y0] = isoProject(i, j, k, cx, cy, tileW, tileH, layerGap);
+          const [x1, y1] = isoProject(i + 1, j, k, cx, cy, tileW, tileH, layerGap);
+          const [x2, y2] = isoProject(i + 1, j + 1, k, cx, cy, tileW, tileH, layerGap);
+          const [x3, y3] = isoProject(i, j + 1, k, cx, cy, tileW, tileH, layerGap);
 
-function bindSlider(sliderId, textId, formatFn) {
-  const slider = document.getElementById(sliderId);
-  const text = document.getElementById(textId);
-  slider.addEventListener("input", () => {
-    text.innerText = formatFn(slider.value);
-  });
-}
+          // Top face (draw top layer or exposed border)
+          if (k === NZ - 1 || i === NX - 1 || j === NY - 1) {
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.lineTo(x1, y1);
+            ctx.lineTo(x2, y2);
+            ctx.lineTo(x3, y3);
+            ctx.closePath();
+            ctx.fillStyle = valToColor(v);
+            ctx.fill();
+            ctx.strokeStyle = dark ? 'rgba(9,9,11,0.35)' : 'rgba(255,255,255,0.35)';
+            ctx.lineWidth = 0.6;
+            ctx.stroke();
+          }
 
-function applyPreset(presetKey) {
-  const presets = {
-    balanced: { rx: 4.0, rz: 2.5, perturb: 0.25, corr: 0.90, aniso: 0.20 },
-    layering: { rx: 6.0, rz: 1.0, perturb: 0.35, corr: 0.88, aniso: 0.05 },
-    channels: { rx: 8.0, rz: 3.0, perturb: 0.30, corr: 0.92, aniso: 0.15 },
-    high_hetero: { rx: 3.0, rz: 1.5, perturb: 0.45, corr: 0.80, aniso: 0.25 }
-  };
+          // Right side wall
+          if (i === NX - 1) {
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x2, y2);
+            ctx.lineTo(x2, y2 + cellDepth);
+            ctx.lineTo(x1, y1 + cellDepth);
+            ctx.closePath();
+            ctx.fillStyle = valToColor(v * 0.85);
+            ctx.fill();
+            ctx.strokeStyle = dark ? 'rgba(9,9,11,0.4)' : 'rgba(0,0,0,0.12)';
+            ctx.lineWidth = 0.5;
+            ctx.stroke();
+          }
 
-  const p = presets[presetKey];
-  if (!p) return;
-
-  setSlider("param-rx", "val-rx", p.rx, `${p.rx.toFixed(1)} ячеек`);
-  setSlider("param-rz", "val-rz", p.rz, `${p.rz.toFixed(1)} слоев`);
-  setSlider("param-perturb", "val-perturb", p.perturb, `${Math.round(p.perturb * 100)}%`);
-  setSlider("param-corr", "val-corr", p.corr, `${p.corr.toFixed(2)}`);
-  setSlider("param-aniso", "val-aniso", p.aniso, `${p.aniso.toFixed(2)}`);
-}
-
-function setSlider(sliderId, textId, val, textVal) {
-  const s = document.getElementById(sliderId);
-  const t = document.getElementById(textId);
-  s.value = val;
-  t.innerText = textVal;
-}
-
-async function loadSystemStatus() {
-  try {
-    const data = await fetchJson(apiUrl("api/system"));
-    STATE.system = data;
-
-    if (data.base_model && Array.isArray(data.base_model.dimens)) {
-      const [nx, ny, nz] = data.base_model.dimens;
-      document.getElementById("dimens-text").innerText = `${nx}×${ny}×${nz}`;
-      if (nz > 0) {
-        STATE.nz = nz;
-        const layerInput = document.getElementById("active-layer");
-        layerInput.max = String(nz);
-        if (STATE.activeLayer > nz) {
-          STATE.activeLayer = nz;
-          layerInput.value = String(nz);
+          // Left side wall
+          if (j === NY - 1) {
+            ctx.beginPath();
+            ctx.moveTo(x3, y3);
+            ctx.lineTo(x2, y2);
+            ctx.lineTo(x2, y2 + cellDepth);
+            ctx.lineTo(x3, y3 + cellDepth);
+            ctx.closePath();
+            ctx.fillStyle = valToColor(v * 0.72);
+            ctx.fill();
+            ctx.strokeStyle = dark ? 'rgba(9,9,11,0.4)' : 'rgba(0,0,0,0.12)';
+            ctx.lineWidth = 0.5;
+            ctx.stroke();
+          }
         }
-        document.getElementById("active-layer-text").innerText = `${STATE.activeLayer} / ${STATE.nz}`;
       }
     }
 
-    if (data.opm_flow) {
-      const badge = document.getElementById("opm-status-text");
-      badge.innerText = data.opm_flow.available ? String(data.opm_flow.engine).toUpperCase() : "Прокси 3D";
+    // Draw 5-spot wells on top surface
+    const wells = [
+      { gx: NX / 2, gy: NY / 2, color: '#dc2626', label: 'P1' },
+      { gx: 1.5, gy: 1.5, color: '#2563eb', label: 'I1' },
+      { gx: NX - 1.5, gy: 1.5, color: '#2563eb', label: 'I2' },
+      { gx: 1.5, gy: NY - 1.5, color: '#2563eb', label: 'I3' },
+      { gx: NX - 1.5, gy: NY - 1.5, color: '#2563eb', label: 'I4' },
+    ];
+    for (const well of wells) {
+      const [wx, wy] = isoProject(well.gx, well.gy, NZ - 1, cx, cy, tileW, tileH, layerGap);
+      ctx.beginPath();
+      ctx.moveTo(wx, wy);
+      ctx.lineTo(wx, wy - 36);
+      ctx.strokeStyle = well.color;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(wx, wy - 38, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = well.color;
+      ctx.fill();
+
+      ctx.font = '600 10px ui-monospace, monospace';
+      ctx.fillStyle = dark ? '#f4f4f5' : '#18181b';
+      ctx.fillText(well.label, wx + 7, wy - 35);
     }
-  } catch (err) {
-    console.error("Error loading system status:", err);
+
+    ctx.restore();
+    landingAnimRaf = requestAnimationFrame(drawFrame);
+  }
+
+  if (!landingAnimRaf) {
+    landingAnimRaf = requestAnimationFrame(drawFrame);
   }
 }
 
-async function loadEnsemblesList() {
-  const select = document.getElementById("ensemble-selector");
-  try {
-    const ensembles = await fetchJson(apiUrl("api/ensembles"));
-    STATE.ensembles = Array.isArray(ensembles) ? ensembles : [];
-    select.innerHTML = "";
-
-    if (STATE.ensembles.length === 0) {
-      STATE.activeEnsemble = null;
-      STATE.activeModel = null;
-      select.innerHTML = `<option value="">Нет сохраненных ансамблей</option>`;
-      document.getElementById("active-model-select").innerHTML = `<option value="">-</option>`;
-      document.getElementById("file-tree-container").textContent = "Файлы отсутствуют";
-      return;
-    }
-
-    STATE.ensembles.forEach((ens, idx) => {
-      const opt = document.createElement("option");
-      opt.value = ens.id;
-      opt.textContent = `${ens.id} (${ens.n_models} мод.)`;
-      if (idx === 0) opt.selected = true;
-      select.appendChild(opt);
-    });
-
-    STATE.activeEnsemble = STATE.ensembles[0].id;
-    await loadEnsembleModels(STATE.activeEnsemble);
-  } catch (err) {
-    console.error("Error loading ensembles:", err);
-    select.innerHTML = `<option value="">Ошибка загрузки</option>`;
-  }
+function enterWorkspace() {
+  document.getElementById('landing-view').classList.add('hidden');
+  document.getElementById('workspace-view').classList.remove('hidden');
+  setTimeout(() => refreshActiveTabView(), 30);
 }
 
-async function loadEnsembleModels(ensembleId) {
-  if (!ensembleId) return;
-  const signal = nextSignal("ensemble");
-  const modelSelect = document.getElementById("active-model-select");
-  try {
-    const data = await fetchJson(apiUrl("api/ensemble-details", { ensemble_id: ensembleId }), { signal });
-    modelSelect.innerHTML = "";
+function returnToLanding() {
+  document.getElementById('workspace-view').classList.add('hidden');
+  document.getElementById('landing-view').classList.remove('hidden');
+  initLandingCanvas();
+}
 
-    if (data && Array.isArray(data.models) && data.models.length > 0) {
-      data.models.forEach((m, idx) => {
-        const opt = document.createElement("option");
-        opt.value = m.model_id;
-        opt.textContent = m.model_id;
-        if (idx === 0) opt.selected = true;
-        modelSelect.appendChild(opt);
-      });
-      STATE.activeModel = data.models[0].model_id;
+// ==========================================
+// Help Modal
+// ==========================================
+
+function openHelpModal() {
+  document.getElementById('help-modal').classList.remove('hidden');
+}
+
+function closeHelpModal() {
+  document.getElementById('help-modal').classList.add('hidden');
+}
+
+// ==========================================
+// Events & Submodule Controls
+// ==========================================
+
+function bindEvents() {
+  // Landing & Header navigation
+  document.getElementById('btn-enter-workspace').addEventListener('click', enterWorkspace);
+  document.getElementById('btn-enter-top').addEventListener('click', enterWorkspace);
+  document.getElementById('btn-back-landing').addEventListener('click', returnToLanding);
+  document.getElementById('btn-toggle-theme').addEventListener('click', toggleTheme);
+  document.getElementById('btn-landing-theme').addEventListener('click', toggleTheme);
+
+  // Help Modal
+  document.getElementById('btn-help').addEventListener('click', openHelpModal);
+  document.getElementById('btn-landing-help').addEventListener('click', openHelpModal);
+  document.getElementById('btn-landing-help-cta').addEventListener('click', openHelpModal);
+  document.getElementById('btn-help-close').addEventListener('click', closeHelpModal);
+  document.getElementById('btn-help-ok').addEventListener('click', closeHelpModal);
+  document.getElementById('help-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'help-modal') closeHelpModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeHelpModal();
+  });
+
+  // Submodule switcher
+  document.getElementById('btn-mode-builder').addEventListener('click', () => setGenerationMode('builder'));
+  document.getElementById('btn-mode-deck').addEventListener('click', () => setGenerationMode('deck'));
+
+  // Builder grid inputs
+  ['builder-area', 'builder-thickness', 'builder-dxy', 'builder-dz'].forEach((id) => {
+    document.getElementById(id).addEventListener('change', updateGridCalculation);
+  });
+
+  // Deck source switch & ZIP upload
+  document.getElementById('deck-source-ex1').addEventListener('change', updateDeckSourceUI);
+  document.getElementById('deck-source-upload').addEventListener('change', updateDeckSourceUI);
+  document.getElementById('btn-pick-zip').addEventListener('click', () => {
+    document.getElementById('input-deck-zip').click();
+  });
+  document.getElementById('input-deck-zip').addEventListener('change', handleZipUpload);
+
+  // Geostatistic sliders
+  document.getElementById('input-n-models').addEventListener('input', (e) => {
+    document.getElementById('val-n-models').textContent = e.target.value;
+  });
+  document.getElementById('input-rx').addEventListener('input', (e) => {
+    document.getElementById('val-rx').textContent = `${parseFloat(e.target.value).toFixed(1)} яч.`;
+  });
+  document.getElementById('input-rz').addEventListener('input', (e) => {
+    document.getElementById('val-rz').textContent = `${parseFloat(e.target.value).toFixed(1)} слоёв`;
+  });
+  document.getElementById('input-perturb').addEventListener('input', (e) => {
+    document.getElementById('val-perturb').textContent = `${e.target.value}%`;
+  });
+  document.getElementById('input-corr').addEventListener('input', (e) => {
+    document.getElementById('val-corr').textContent = parseFloat(e.target.value).toFixed(2);
+  });
+  document.getElementById('input-aniso').addEventListener('input', (e) => {
+    document.getElementById('val-aniso').textContent = parseFloat(e.target.value).toFixed(2);
+  });
+
+  // Collector preset adjusts perturbation & anisotropy softly
+  document.getElementById('preset-selector').addEventListener('change', (e) => {
+    const val = e.target.value;
+    if (val === 'carbonate') {
+      document.getElementById('input-perturb').value = 35;
+      document.getElementById('input-aniso').value = 0.15;
+    } else if (val === 'sandstone') {
+      document.getElementById('input-perturb').value = 25;
+      document.getElementById('input-aniso').value = 0.25;
     } else {
-      STATE.activeModel = null;
-      modelSelect.innerHTML = `<option value="">-</option>`;
-      return;
+      document.getElementById('input-perturb').value = 20;
+      document.getElementById('input-aniso').value = 0.08;
     }
+    document.getElementById('val-perturb').textContent = `${document.getElementById('input-perturb').value}%`;
+    document.getElementById('val-aniso').textContent = parseFloat(document.getElementById('input-aniso').value).toFixed(2);
+  });
 
-    await loadModelFilesList();
-    if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
-    if (STATE.activeTab === "tab-3d") render3DMesh();
-    if (STATE.activeTab === "tab-qc") renderQcDiagnostic();
-    if (STATE.activeTab === "tab-flow") renderFlowCurves();
+  // Tabs
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  // Toolbar selectors
+  document.getElementById('ensemble-selector').addEventListener('change', (e) => {
+    if (e.target.value) selectEnsemble(e.target.value);
+  });
+  document.getElementById('active-model-select').addEventListener('change', (e) => {
+    state.activeModel = e.target.value;
+    refreshActiveTabView();
+  });
+  document.getElementById('active-property').addEventListener('change', (e) => {
+    state.activeProperty = e.target.value;
+    if (state.activeTab === 'tab-reservoir' || state.activeTab === 'tab-3d') {
+      refreshActiveTabView();
+    }
+  });
+  document.getElementById('btn-layer-prev').addEventListener('click', () => {
+    if (state.layerK > 1) {
+      state.layerK--;
+      updateLayerLabel();
+      if (state.activeTab === 'tab-reservoir') renderReservoirViews();
+    }
+  });
+  document.getElementById('btn-layer-next').addEventListener('click', () => {
+    if (state.layerK < state.maxLayers) {
+      state.layerK++;
+      updateLayerLabel();
+      if (state.activeTab === 'tab-reservoir') renderReservoirViews();
+    }
+  });
+
+  // Actions: Generate & Export
+  document.getElementById('btn-generate').addEventListener('click', startBatchGeneration);
+  document.getElementById('btn-download-ensemble').addEventListener('click', () => {
+    if (!state.activeEnsemble) return;
+    const qs = new URLSearchParams({ ensemble_id: state.activeEnsemble });
+    downloadFromApi(`api/export-zip?${qs.toString()}`);
+  });
+  document.getElementById('btn-download-model').addEventListener('click', () => {
+    if (!state.activeEnsemble || !state.activeModel) return;
+    const qs = new URLSearchParams({
+      ensemble_id: state.activeEnsemble,
+      model_id: state.activeModel,
+    });
+    downloadFromApi(`api/export-zip?${qs.toString()}`);
+  });
+
+  document.getElementById('btn-copy-code').addEventListener('click', () => {
+    const code = document.getElementById('code-content').textContent;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(code).catch(() => {});
+    }
+    const btn = document.getElementById('btn-copy-code');
+    btn.textContent = 'Скопировано';
+    setTimeout(() => { btn.textContent = 'Копировать'; }, 1400);
+  });
+  document.getElementById('btn-download-single-file').addEventListener('click', () => {
+    if (!state.activeEnsemble || !state.activeModel || !state.activeFileRelPath) return;
+    const qs = new URLSearchParams({
+      ensemble_id: state.activeEnsemble,
+      model_id: state.activeModel,
+      rel_path: state.activeFileRelPath,
+    });
+    downloadFromApi(`api/download-single-file?${qs.toString()}`);
+  });
+}
+
+function downloadFromApi(pathWithQuery) {
+  const link = document.createElement('a');
+  link.href = apiUrl(pathWithQuery);
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+function setGenerationMode(mode) {
+  state.mode = mode;
+  document.getElementById('btn-mode-builder').classList.toggle('active', mode === 'builder');
+  document.getElementById('btn-mode-deck').classList.toggle('active', mode === 'deck');
+  document.getElementById('panel-builder-settings').classList.toggle('hidden', mode !== 'builder');
+  document.getElementById('panel-deck-settings').classList.toggle('hidden', mode !== 'deck');
+  document.getElementById('sidebar-mode-badge').textContent = mode === 'builder' ? 'Конструктор' : 'Готовая модель';
+  updateGridCalculation();
+}
+
+function updateDeckSourceUI() {
+  const isUpload = document.getElementById('deck-source-upload').checked;
+  state.deckSource = isUpload ? 'upload' : 'ex1';
+  document.getElementById('deck-upload-box').classList.toggle('hidden', !isUpload);
+  updateGridCalculation();
+}
+
+function getBuilderGridValues() {
+  const areaVal = document.getElementById('builder-area').value;
+  const [domX, domY] = areaVal.split('x').map(Number);
+  const domZ = parseFloat(document.getElementById('builder-thickness').value);
+  const dxy = parseFloat(document.getElementById('builder-dxy').value);
+  const dzMode = document.getElementById('builder-dz').value;
+
+  const nx = Math.max(4, Math.round(domX / dxy));
+  const ny = Math.max(4, Math.round(domY / dxy));
+  const nz = dzMode === 'single' ? 1 : Math.max(1, Math.round(domZ / parseFloat(dzMode)));
+  return {
+    domain_x_m: domX,
+    domain_y_m: domY,
+    domain_z_m: domZ,
+    dxy_m: dxy,
+    dz_mode: dzMode,
+    nx,
+    ny,
+    nz,
+    totalCells: nx * ny * nz,
+  };
+}
+
+function updateGridCalculation() {
+  const rzInput = document.getElementById('input-rz');
+  const rzLabel = document.getElementById('val-rz');
+  const genBtn = document.getElementById('btn-generate');
+  const badge = document.getElementById('grid-calc-badge');
+
+  if (state.mode === 'builder') {
+    const g = getBuilderGridValues();
+    const isSingle = g.nz === 1;
+    rzInput.disabled = isSingle;
+    rzLabel.textContent = isSingle ? 'Однопластовая (Nz=1)' : `${parseFloat(rzInput.value).toFixed(1)} слоёв`;
+
+    const overLimit = g.totalCells > state.maxWebCells;
+    badge.textContent = overLimit
+      ? `Сетка ${g.nx}×${g.ny}×${g.nz} = ${g.totalCells.toLocaleString('ru-RU')} ячеек (превышен лимит ${state.maxWebCells.toLocaleString('ru-RU')}! Увеличьте шаг)`
+      : `Сетка: ${g.nx} × ${g.ny} × ${g.nz} = ${g.totalCells.toLocaleString('ru-RU')} ячеек`;
+    badge.style.color = overLimit ? '#dc2626' : 'var(--text-secondary)';
+    badge.style.borderColor = overLimit ? '#dc2626' : 'var(--badge-border)';
+    if (!state.isGenerating) {
+      genBtn.disabled = overLimit;
+      genBtn.style.opacity = overLimit ? '0.5' : '1';
+    }
+  } else {
+    rzInput.disabled = false;
+    rzLabel.textContent = `${parseFloat(rzInput.value).toFixed(1)} слоёв`;
+    if (!state.isGenerating) {
+      genBtn.disabled = false;
+      genBtn.style.opacity = '1';
+    }
+  }
+}
+
+async function handleZipUpload(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  const statusEl = document.getElementById('upload-status-card');
+  statusEl.textContent = `Загрузка и разбор ${file.name}...`;
+  statusEl.style.color = 'var(--text-secondary)';
+
+  const form = new FormData();
+  form.append('file', file);
+  try {
+    const res = await fetch(apiUrl('api/upload-model'), { method: 'POST', body: form });
+    const payload = await res.json();
+    if (!res.ok) {
+      throw new Error(payload?.detail || `HTTP ${res.status}`);
+    }
+    state.uploadedDeck = payload;
+    const d = payload.dimens;
+    statusEl.textContent =
+      `Готово: ${payload.filename} | Сетка ${d[0]}×${d[1]}×${d[2]} | Скважин: ${payload.n_wells} | μ=${payload.fluid.oil_viscosity} сП`;
+    statusEl.style.color = '#059669';
   } catch (err) {
-    if (err.name === "AbortError") return;
-    console.error("Error loading ensemble details:", err);
-    STATE.activeModel = null;
-    modelSelect.innerHTML = `<option value="">Ошибка</option>`;
+    state.uploadedDeck = null;
+    statusEl.textContent = `Ошибка загрузки: ${err.message}`;
+    statusEl.style.color = '#dc2626';
+  } finally {
+    event.target.value = '';
   }
 }
 
 // ==========================================
-// File Tree & Code Viewer Logic
+// Contextual Selectors & Tabs
 // ==========================================
 
-async function loadModelFilesList() {
-  if (!STATE.activeEnsemble || !STATE.activeModel) return;
-  const signal = nextSignal("filesList");
-  const container = document.getElementById("file-tree-container");
+function updateContextualToolbar() {
+  const showSpatial = state.activeTab === 'tab-3d' || state.activeTab === 'tab-reservoir';
+  document.getElementById('control-group-property').classList.toggle('hidden', !showSpatial);
+  document.getElementById('control-group-layer').classList.toggle('hidden', !showSpatial);
+}
+
+function switchTab(tabId) {
+  state.activeTab = tabId;
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === tabId);
+  });
+  document.querySelectorAll('.tab-content').forEach((pane) => {
+    pane.classList.toggle('hidden', pane.id !== tabId);
+  });
+  updateContextualToolbar();
+  refreshActiveTabView();
+}
+
+function updateLayerLabel() {
+  const suffix = state.maxLayers === 1 ? ' (1 слой)' : '';
+  document.getElementById('active-layer-text').textContent = `${state.layerK} / ${state.maxLayers}${suffix}`;
+}
+
+function refreshActiveTabView() {
+  if (!state.activeEnsemble) return;
+  if (state.activeTab === 'tab-3d') {
+    render3DMesh();
+  } else if (state.activeTab === 'tab-reservoir') {
+    renderReservoirViews();
+  } else if (state.activeTab === 'tab-qc') {
+    renderQcDiagnostic();
+  } else if (state.activeTab === 'tab-flow') {
+    renderFlowCurves();
+  } else if (state.activeTab === 'tab-files') {
+    loadFileList();
+  }
+}
+
+// ==========================================
+// API Data Loading
+// ==========================================
+
+async function loadSystemInfo() {
   try {
-    const files = await fetchJson(
-      apiUrl("api/file-list", { ensemble_id: STATE.activeEnsemble, model_id: STATE.activeModel }),
-      { signal }
-    );
-    STATE.filesList = Array.isArray(files) ? files : [];
+    const data = await fetchJson('api/system');
+    state.systemInfo = data;
+    if (data.max_web_cells) state.maxWebCells = data.max_web_cells;
+  } catch (err) {
+    console.warn('Failed loading system info', err);
+  }
+}
 
-    container.textContent = "";
-    document.getElementById("file-count-badge").innerText = `${STATE.filesList.length} файлов`;
+async function loadEnsembles() {
+  try {
+    const ensembles = await fetchJson('api/ensembles');
+    state.ensembles = ensembles;
 
-    if (STATE.filesList.length === 0) {
-      const emptyEl = document.createElement("div");
-      emptyEl.className = "p-3 text-xs";
-      emptyEl.style.color = "var(--text-muted)";
-      emptyEl.textContent = "Файлы отсутствуют";
-      container.appendChild(emptyEl);
-      STATE.activeFileRelPath = null;
+    const sel = document.getElementById('ensemble-selector');
+    sel.innerHTML = '';
+
+    if (ensembles.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'Нет ансамблей — нажмите «Сгенерировать»';
+      sel.appendChild(opt);
       return;
     }
 
-    const prevPath = STATE.activeFileRelPath;
-    let initialIdx = 0;
-    if (prevPath) {
-      const foundIdx = STATE.filesList.findIndex(f => f.rel_path === prevPath);
-      if (foundIdx >= 0) initialIdx = foundIdx;
-    }
-
-    STATE.filesList.forEach((file, idx) => {
-      const isSelected = idx === initialIdx;
-      const row = document.createElement("div");
-      row.className = "flex items-center justify-between px-2.5 py-1.5 rounded cursor-pointer transition-colors hover:opacity-80 " +
-                      (isSelected ? "font-semibold" : "");
-      row.style.background = isSelected ? "var(--surface-hover)" : "transparent";
-      row.style.color = isSelected ? "var(--text-primary)" : "var(--text-secondary)";
-
-      const sizeKb = ((Number(file.size_bytes) || 0) / 1024).toFixed(1);
-      let badgeStyle = "color: var(--text-muted); border-color: var(--border);";
-      if (file.type === "data") badgeStyle = "color: #d97706; border-color: #f59e0b;";
-      else if (file.type === "inc" || file.type === "sch") badgeStyle = "color: #0284c7; border-color: #38bdf8;";
-      else if (file.type === "csv") badgeStyle = "color: #059669; border-color: #34d399;";
-
-      const left = document.createElement("div");
-      left.className = "flex items-center gap-2 truncate";
-
-      const badge = document.createElement("span");
-      badge.className = "text-[9px] uppercase px-1 py-0.2 rounded border font-mono font-medium";
-      badge.style.cssText = badgeStyle;
-      badge.textContent = String(file.type ?? "");
-
-      const nameSpan = document.createElement("span");
-      nameSpan.className = "truncate";
-      nameSpan.textContent = String(file.name ?? "");
-
-      const sizeSpan = document.createElement("span");
-      sizeSpan.className = "text-[10px] shrink-0";
-      sizeSpan.style.color = "var(--text-muted)";
-      sizeSpan.textContent = `${sizeKb}K`;
-
-      left.append(badge, nameSpan);
-      row.append(left, sizeSpan);
-
-      row.addEventListener("click", () => {
-        Array.from(container.children).forEach(d => {
-          d.style.background = "transparent";
-          d.style.color = "var(--text-secondary)";
-          d.classList.remove("font-semibold");
-        });
-        row.style.background = "var(--surface-hover)";
-        row.style.color = "var(--text-primary)";
-        row.classList.add("font-semibold");
-        STATE.activeFileRelPath = file.rel_path;
-        loadFileContent();
-      });
-
-      container.appendChild(row);
+    ensembles.forEach((ens) => {
+      const opt = document.createElement('option');
+      opt.value = ens.ensemble_id;
+      const dt = ens.created_at ? ens.created_at.substring(5, 16).replace('T', ' ') : '';
+      const dims = ens.dimens ? `${ens.dimens[0]}×${ens.dimens[1]}×${ens.dimens[2]}` : '';
+      opt.textContent = `${ens.ensemble_id} (${ens.n_models} мод., ${dims}, ${dt})`;
+      sel.appendChild(opt);
     });
 
-    STATE.activeFileRelPath = STATE.filesList[initialIdx].rel_path;
-    await loadFileContent();
+    const target = state.activeEnsemble && ensembles.some((e) => e.ensemble_id === state.activeEnsemble)
+      ? state.activeEnsemble
+      : ensembles[0].ensemble_id;
+    sel.value = target;
+    await selectEnsemble(target);
   } catch (err) {
-    if (err.name === "AbortError") return;
-    console.error("Error loading model files list:", err);
-    container.textContent = "";
-    document.getElementById("file-count-badge").innerText = "0 файлов";
+    console.error('Failed loading ensembles', err);
   }
 }
 
-async function loadFileContent() {
-  if (!STATE.activeEnsemble || !STATE.activeModel || !STATE.activeFileRelPath) return;
-  const signal = nextSignal("fileContent");
+async function selectEnsemble(ensembleId) {
+  state.activeEnsemble = ensembleId;
   try {
-    const data = await fetchJson(
-      apiUrl("api/file-content", {
-        ensemble_id: STATE.activeEnsemble,
-        model_id: STATE.activeModel,
-        rel_path: STATE.activeFileRelPath
-      }),
-      { signal }
-    );
+    const details = await fetchJson(`api/ensemble-details?${new URLSearchParams({ ensemble_id: ensembleId })}`);
+    state.activeEnsembleMeta = details;
 
-    document.getElementById("active-filename").innerText = data.filename || "-";
-    const sizeKb = ((Number(data.size_bytes) || 0) / 1024).toFixed(1);
-    document.getElementById("active-file-stats").innerText = `${data.line_count ?? 0} строк · ${sizeKb} KB`;
+    const dims = details.dimens || [15, 15, 6];
+    state.maxLayers = Math.max(1, parseInt(dims[2], 10) || 1);
+    if (state.layerK > state.maxLayers) state.layerK = 1;
+    updateLayerLabel();
 
-    const lineCount = Number(data.line_count) || 0;
-    const lineNumbers = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
-    document.getElementById("code-line-numbers").innerText = lineNumbers;
-    document.getElementById("code-content").innerText = data.content || "";
+    const dom = details.domain_m;
+    const domStr = dom ? ` | ${Math.round(dom.x)}×${Math.round(dom.y)}×${dom.z} м` : '';
+    document.getElementById('header-grid-badge').textContent = `Сетка: ${dims[0]}×${dims[1]}×${dims[2]}${domStr}`;
+
+    const modSel = document.getElementById('active-model-select');
+    modSel.innerHTML = '';
+    const models = details.models || [];
+    models.forEach((m) => {
+      const opt = document.createElement('option');
+      opt.value = m.model_id;
+      const qcStatus = m.qc ? m.qc.status : '';
+      opt.textContent = qcStatus ? `${m.model_id} [${qcStatus}]` : m.model_id;
+      modSel.appendChild(opt);
+    });
+
+    if (models.length > 0) {
+      state.activeModel = models[0].model_id;
+      modSel.value = state.activeModel;
+    }
+
+    refreshActiveTabView();
   } catch (err) {
-    if (err.name === "AbortError") return;
-    console.error("Error loading file content:", err);
-    document.getElementById("active-filename").innerText = "-";
-    document.getElementById("active-file-stats").innerText = "- строк · - KB";
-    document.getElementById("code-line-numbers").innerText = "";
-    document.getElementById("code-content").innerText = err.message || "Не удалось загрузить файл.";
+    console.error('Error loading ensemble details', err);
   }
 }
 
 // ==========================================
-// Plotly Visualizations
+// 3D Visualization (Tab 1)
 // ==========================================
 
-async function renderReservoirViews() {
-  const signal = nextSignal("reservoir");
-  await Promise.all([
-    renderBaseHeatmap(signal),
-    renderSynthHeatmap(signal)
-  ]);
-}
-
-async function renderBaseHeatmap(signal) {
-  try {
-    const data = await fetchJson(
-      apiUrl("api/base-slice", { property_name: STATE.activeProperty, layer_k: STATE.activeLayer }),
-      { signal }
-    );
-
-    document.getElementById("base-stats-label").innerText = `min: ${data.min.toFixed(3)} | max: ${data.max.toFixed(3)}`;
-
-    const plotData = [{
-      z: data.data,
-      type: "heatmap",
-      colorscale: "Viridis",
-      zmin: data.min,
-      zmax: data.max,
-      colorbar: { len: 0.9, thickness: 8, tickfont: { color: "#71717a" } }
-    }];
-
-    const theme = getPlotTheme();
-    const layout = {
-      ...theme,
-      xaxis: { title: "X (Колонки I)", ...theme.xaxis },
-      yaxis: { title: "Y (Ряды J)", ...theme.yaxis }
-    };
-
-    Plotly.react("plot-base-heatmap", plotData, layout, { responsive: true, displayModeBar: false });
-  } catch (err) {
-    if (err.name === "AbortError") return;
-    console.error("Error rendering base heatmap:", err);
-    document.getElementById("base-stats-label").innerText = "min: - | max: -";
-  }
-}
-
-async function renderSynthHeatmap(signal) {
-  if (!STATE.activeEnsemble || !STATE.activeModel) return;
-  try {
-    const data = await fetchJson(
-      apiUrl("api/model-slice", {
-        ensemble_id: STATE.activeEnsemble,
-        model_id: STATE.activeModel,
-        property_name: STATE.activeProperty,
-        layer_k: STATE.activeLayer
-      }),
-      { signal }
-    );
-
-    document.getElementById("synth-stats-label").innerText = `min: ${data.min.toFixed(3)} | max: ${data.max.toFixed(3)}`;
-
-    const plotData = [{
-      z: data.data,
-      type: "heatmap",
-      colorscale: "Viridis",
-      zmin: data.min,
-      zmax: data.max,
-      colorbar: { len: 0.9, thickness: 8, tickfont: { color: "#71717a" } }
-    }];
-
-    const theme = getPlotTheme();
-    const layout = {
-      ...theme,
-      xaxis: { title: "X (Колонки I)", ...theme.xaxis },
-      yaxis: { title: "Y (Ряды J)", ...theme.yaxis }
-    };
-
-    Plotly.react("plot-synth-heatmap", plotData, layout, { responsive: true, displayModeBar: false });
-  } catch (err) {
-    if (err.name === "AbortError") return;
-    console.error("Error rendering synth heatmap:", err);
-    document.getElementById("synth-stats-label").innerText = "min: - | max: -";
-  }
+function isEx1BaselineMode() {
+  const m = state.activeEnsembleMeta;
+  return Boolean(m && m.mode === 'deck' && m.source_label === 'HEAD_OF_MODEL_1.DATA');
 }
 
 async function render3DMesh() {
-  const signal = nextSignal("mesh3d");
-  const statsEl = document.getElementById("mesh3d-stats-label");
+  const ensId = state.activeEnsemble;
+  const modId = state.activeModel;
+  if (!ensId || !modId) return;
+
+  const prop = state.activeProperty;
+  const themeColors = getPlotlyColors();
+  const signal = nextSignal('mesh3d');
+  const showBase = isEx1BaselineMode();
+
+  const wrapper = document.getElementById('grid-3d-wrapper');
+  const baseCard = document.getElementById('card-base-3d');
+  baseCard.classList.toggle('hidden', !showBase);
+  wrapper.classList.toggle('lg:grid-cols-2', showBase);
+  wrapper.classList.toggle('lg:grid-cols-1', !showBase);
+
+  const reqs = [
+    fetchJson(`api/model-3d?${new URLSearchParams({ ensemble_id: ensId, model_id: modId, property_name: prop })}`, { signal }),
+  ];
+  if (showBase) {
+    reqs.push(fetchJson(`api/base-3d?${new URLSearchParams({ property_name: prop })}`, { signal }));
+  }
+
   try {
-    const url = (STATE.activeEnsemble && STATE.activeModel)
-      ? apiUrl("api/model-3d", {
-          ensemble_id: STATE.activeEnsemble,
-          model_id: STATE.activeModel,
-          property_name: STATE.activeProperty
-        })
-      : apiUrl("api/base-3d", { property_name: STATE.activeProperty });
-    const data = await fetchJson(url, { signal });
+    const [synthData, baseData] = await Promise.all(reqs);
 
-    const vals = Array.isArray(data.values) ? data.values : [];
-    let minVal = 0;
-    let maxVal = 0;
-    if (vals.length > 0) {
-      minVal = vals[0];
-      maxVal = vals[0];
-      for (let i = 1; i < vals.length; i++) {
-        if (vals[i] < minVal) minVal = vals[i];
-        if (vals[i] > maxVal) maxVal = vals[i];
-      }
+    if (showBase && baseData) {
+      Plotly.newPlot('plot-base-3d', [
+        {
+          type: 'scatter3d',
+          mode: 'markers',
+          x: baseData.x,
+          y: baseData.y,
+          z: baseData.z,
+          marker: {
+            size: 5,
+            color: baseData.values,
+            colorscale: themeColors.colorscale,
+            opacity: 0.88,
+            colorbar: { title: prop, thickness: 12, len: 0.72, tickfont: { color: themeColors.muted, size: 10 } },
+          },
+          hovertemplate: 'X:%{x} Y:%{y} Z:%{z}<br>Значение: %{marker.color:.3f}<extra></extra>',
+        },
+      ], {
+        paper_bgcolor: themeColors.paper,
+        margin: { t: 10, b: 10, l: 10, r: 10 },
+        scene: {
+          aspectmode: 'manual',
+          aspectratio: { x: 1.2, y: 1.2, z: 0.6 },
+          xaxis: { title: 'I (X)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+          yaxis: { title: 'J (Y)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+          zaxis: { title: 'K (Слой)', autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+        },
+      }, { responsive: true, displayModeBar: false });
     }
-    if (statsEl) {
-      const mLabel = (STATE.activeEnsemble && STATE.activeModel) ? STATE.activeModel : "EX1 (База)";
-      statsEl.innerText = vals.length
-        ? `${mLabel} · ${STATE.activeProperty} · min: ${minVal.toFixed(3)} | max: ${maxVal.toFixed(3)}`
-        : `${mLabel} · нет данных`;
-    }
 
-    const plotData = [{
-      type: "scatter3d",
-      mode: "markers",
-      x: data.x,
-      y: data.y,
-      z: data.z,
-      marker: {
-        size: 6.5,
-        symbol: "square",
-        color: vals,
-        colorscale: "Viridis",
-        opacity: 0.92,
-        colorbar: { len: 0.65, thickness: 10, tickfont: { color: "#71717a" } }
-      }
-    }];
+    const dx = synthData.dx || 50;
+    const dy = synthData.dy || 50;
+    const dz = synthData.dz || 5;
+    const minVal = Math.min(...synthData.values);
+    const maxVal = Math.max(...synthData.values);
+    const wells = synthData.wells || [];
 
-    const dark = isDarkMode();
-    const layout = {
-      paper_bgcolor: "rgba(0,0,0,0)",
-      uirevision: "mesh3d",
-      scene: {
-        xaxis: { title: "X", gridcolor: dark ? "#18181c" : "#e4e4e7", backgroundcolor: "rgba(0,0,0,0)" },
-        yaxis: { title: "Y", gridcolor: dark ? "#18181c" : "#e4e4e7", backgroundcolor: "rgba(0,0,0,0)" },
-        zaxis: { title: "Z", gridcolor: dark ? "#18181c" : "#e4e4e7", backgroundcolor: "rgba(0,0,0,0)", autorange: "reversed" },
-        camera: { eye: { x: 1.5, y: 1.5, z: 1.2 } }
+    document.getElementById('mesh3d-stats-label').textContent =
+      `${modId} | ${synthData.nx}×${synthData.ny}×${synthData.nz} | min: ${minVal.toFixed(3)} | max: ${maxVal.toFixed(3)}`;
+
+    const traces = [
+      {
+        type: 'scatter3d',
+        mode: 'markers',
+        name: prop,
+        x: synthData.x.map((xi) => (xi + 0.5) * dx),
+        y: synthData.y.map((yi) => (yi + 0.5) * dy),
+        z: synthData.z.map((zi) => (zi + 0.5) * dz),
+        marker: {
+          size: synthData.nz === 1 ? 6 : 4.5,
+          color: synthData.values,
+          colorscale: themeColors.colorscale,
+          opacity: 0.88,
+          colorbar: { title: prop, thickness: 12, len: 0.72, tickfont: { color: themeColors.muted, size: 10 } },
+        },
+        hovertemplate: 'X:%{x:.0f}м Y:%{y:.0f}м Z:%{z:.1f}м<br>Значение: %{marker.color:.3f}<extra></extra>',
       },
-      margin: { l: 0, r: 0, t: 0, b: 0 }
-    };
+    ];
 
-    Plotly.react("plot-3d-reservoir", plotData, layout, { responsive: true });
+    if (wells.length > 0) {
+      const inj = wells.filter((w) => w.type === 'INJ');
+      const prod = wells.filter((w) => w.type !== 'INJ');
+      if (inj.length > 0) {
+        traces.push({
+          type: 'scatter3d',
+          mode: 'markers+text',
+          name: 'Нагнетательные',
+          x: inj.map((w) => (w.i + 0.5) * dx),
+          y: inj.map((w) => (w.j + 0.5) * dy),
+          z: inj.map(() => 0),
+          text: inj.map((w) => w.name),
+          textposition: 'top center',
+          textfont: { size: 10, color: '#2563eb' },
+          marker: { size: 7, symbol: 'diamond', color: '#2563eb' },
+        });
+      }
+      if (prod.length > 0) {
+        traces.push({
+          type: 'scatter3d',
+          mode: 'markers+text',
+          name: 'Добывающие',
+          x: prod.map((w) => (w.i + 0.5) * dx),
+          y: prod.map((w) => (w.j + 0.5) * dy),
+          z: prod.map(() => 0),
+          text: prod.map((w) => w.name),
+          textposition: 'top center',
+          textfont: { size: 10, color: '#dc2626' },
+          marker: { size: 7, symbol: 'circle', color: '#dc2626' },
+        });
+      }
+    }
+
+    const zAspect = synthData.nz === 1 ? 0.28 : 0.6;
+    Plotly.newPlot('plot-synth-3d', traces, {
+      paper_bgcolor: themeColors.paper,
+      margin: { t: 10, b: 10, l: 10, r: 10 },
+      legend: { x: 0.01, y: 0.99, font: { color: themeColors.text, size: 10 } },
+      scene: {
+        aspectmode: 'manual',
+        aspectratio: { x: 1.25, y: 1.25, z: zAspect },
+        xaxis: { title: 'X (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+        yaxis: { title: 'Y (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+        zaxis: { title: 'Глубина (м)', autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+      },
+    }, { responsive: true, displayModeBar: false });
   } catch (err) {
-    if (err.name === "AbortError") return;
-    console.error("Error rendering 3D mesh:", err);
-    if (statsEl) statsEl.innerText = "Ошибка загрузки 3D";
+    if (err.name !== 'AbortError') console.error('Failed rendering 3D mesh', err);
   }
 }
 
-async function renderQcDiagnostic() {
-  const signal = nextSignal("qc");
+// ==========================================
+// 2D Slices Visualization (Tab 2)
+// ==========================================
+
+async function renderReservoirViews() {
+  const ensId = state.activeEnsemble;
+  const modId = state.activeModel;
+  if (!ensId || !modId) return;
+
+  const prop = state.activeProperty;
+  const k = state.layerK;
+  const themeColors = getPlotlyColors();
+  const signal = nextSignal('slices2d');
+  const showBase = isEx1BaselineMode();
+
+  const wrapper = document.getElementById('grid-2d-wrapper');
+  document.getElementById('card-base-2d').classList.toggle('hidden', !showBase);
+  wrapper.classList.toggle('lg:grid-cols-2', showBase);
+  wrapper.classList.toggle('lg:grid-cols-1', !showBase);
+
+  const reqs = [
+    fetchJson(`api/model-slice?${new URLSearchParams({ ensemble_id: ensId, model_id: modId, property_name: prop, layer_k: String(k) })}`, { signal }),
+  ];
+  if (showBase) {
+    reqs.push(fetchJson(`api/base-slice?${new URLSearchParams({ property_name: prop, layer_k: String(k) })}`, { signal }));
+  }
+
   try {
-    const url = apiUrl("api/qc-diagnostic", {
-      ensemble_id: STATE.activeEnsemble || "",
-      model_id: STATE.activeModel || ""
+    const [synthData, baseData] = await Promise.all(reqs);
+
+    if (showBase && baseData) {
+      document.getElementById('base-stats-label').textContent =
+        `min: ${baseData.min.toFixed(3)} | max: ${baseData.max.toFixed(3)}`;
+      Plotly.newPlot('plot-base-2d', [
+        {
+          z: baseData.data,
+          type: 'heatmap',
+          colorscale: themeColors.colorscale,
+          zmin: baseData.min,
+          zmax: baseData.max,
+          colorbar: { thickness: 12, len: 0.85, tickfont: { color: themeColors.muted, size: 10 } },
+        },
+      ], {
+        paper_bgcolor: themeColors.paper,
+        plot_bgcolor: themeColors.plot,
+        margin: { t: 18, b: 36, l: 42, r: 12 },
+        xaxis: { title: 'X (I)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+        yaxis: { title: 'Y (J)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 }, scaleanchor: 'x' },
+      }, { responsive: true, displayModeBar: false });
+    }
+
+    const dx = (synthData.cell_size_m && synthData.cell_size_m.dx) || 50;
+    const dy = (synthData.cell_size_m && synthData.cell_size_m.dy) || 50;
+    const xMeters = Array.from({ length: synthData.nx }, (_, i) => (i + 0.5) * dx);
+    const yMeters = Array.from({ length: synthData.ny }, (_, j) => (j + 0.5) * dy);
+
+    document.getElementById('synth-stats-label').textContent =
+      `Слой ${synthData.layer_k}/${synthData.nz} | min: ${synthData.min.toFixed(3)} | max: ${synthData.max.toFixed(3)}`;
+
+    const traces = [
+      {
+        x: xMeters,
+        y: yMeters,
+        z: synthData.data,
+        type: 'heatmap',
+        colorscale: themeColors.colorscale,
+        zmin: synthData.min,
+        zmax: synthData.max,
+        colorbar: { thickness: 12, len: 0.85, tickfont: { color: themeColors.muted, size: 10 } },
+        hovertemplate: 'X:%{x:.0f}м Y:%{y:.0f}м<br>Значение: %{z:.4f}<extra></extra>',
+      },
+    ];
+
+    const wells = synthData.wells || [];
+    const inj = wells.filter((w) => w.type === 'INJ');
+    const prod = wells.filter((w) => w.type !== 'INJ');
+    if (inj.length > 0) {
+      traces.push({
+        type: 'scatter',
+        mode: 'markers+text',
+        name: 'Нагнетательные',
+        x: inj.map((w) => (w.i + 0.5) * dx),
+        y: inj.map((w) => (w.j + 0.5) * dy),
+        text: inj.map((w) => w.name),
+        textposition: 'top center',
+        textfont: { size: 10, color: '#ffffff' },
+        marker: { size: 9, symbol: 'triangle-up', color: '#2563eb', line: { color: '#ffffff', width: 1.5 } },
+      });
+    }
+    if (prod.length > 0) {
+      traces.push({
+        type: 'scatter',
+        mode: 'markers+text',
+        name: 'Добывающие',
+        x: prod.map((w) => (w.i + 0.5) * dx),
+        y: prod.map((w) => (w.j + 0.5) * dy),
+        text: prod.map((w) => w.name),
+        textposition: 'top center',
+        textfont: { size: 10, color: '#ffffff' },
+        marker: { size: 9, symbol: 'circle', color: '#dc2626', line: { color: '#ffffff', width: 1.5 } },
+      });
+    }
+
+    Plotly.newPlot('plot-synth-2d', traces, {
+      paper_bgcolor: themeColors.paper,
+      plot_bgcolor: themeColors.plot,
+      margin: { t: 18, b: 40, l: 50, r: 12 },
+      legend: { orientation: 'h', y: 1.07, font: { color: themeColors.text, size: 10 } },
+      xaxis: { title: 'X (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+      yaxis: { title: 'Y (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 }, scaleanchor: 'x' },
+    }, { responsive: true, displayModeBar: false });
+  } catch (err) {
+    if (err.name !== 'AbortError') console.error('Failed rendering 2D slices', err);
+  }
+}
+
+// ==========================================
+// Quality Control & Variograms (Tab 3)
+// ==========================================
+
+async function renderQcDiagnostic() {
+  if (!state.activeEnsemble || !state.activeModel) return;
+  const themeColors = getPlotlyColors();
+  const signal = nextSignal('qc');
+
+  try {
+    const qs = new URLSearchParams({
+      ensemble_id: state.activeEnsemble,
+      model_id: state.activeModel,
     });
-    const data = await fetchJson(url, { signal });
+    const data = await fetchJson(`api/qc-diagnostic?${qs.toString()}`, { signal });
 
     if (data.summary_metrics) {
       const m = data.summary_metrics;
-      document.getElementById("qc-score-val").innerText = `${m.score} / 100`;
-      document.getElementById("qc-z-val").innerText =
-        m.vertical_continuity === "PRESERVED" ? `Норма (${m.z_lag1_ratio})` : `Слабая (${m.z_lag1_ratio})`;
-      document.getElementById("qc-petro-val").innerText = m.petro_corr_r !== undefined ? m.petro_corr_r.toFixed(2) : "-";
-      document.getElementById("qc-aniso-val").innerText = m.anisotropy_kz_kx !== undefined ? m.anisotropy_kz_kx.toFixed(2) : "-";
-    } else {
-      document.getElementById("qc-score-val").innerText = "-";
-      document.getElementById("qc-z-val").innerText = "-";
-      document.getElementById("qc-petro-val").innerText = "-";
-      document.getElementById("qc-aniso-val").innerText = "-";
+      document.getElementById('qc-score-val').textContent = `${m.score} / 100 (${m.status})`;
+      if (m.single_layer) {
+        document.getElementById('qc-z-val').textContent = `Однопластовая (X: ${m.x_lag1_ratio ?? '-'})`;
+      } else {
+        document.getElementById('qc-z-val').textContent = `${m.vertical_continuity} (${m.z_lag1_ratio ?? '-'})`;
+      }
+      document.getElementById('qc-petro-val').textContent = `R = ${m.petro_corr_r}`;
+      document.getElementById('qc-aniso-val').textContent = `Kz/Kx = ${m.anisotropy_kz_kx}`;
     }
 
-    const dark = isDarkMode();
-    const theme = getPlotTheme();
-    const varData = [
-      {
-        x: data.lags_z,
-        y: data.variogram_z_base,
-        name: "Базовая (Z)",
-        mode: "lines",
-        line: { color: dark ? "#e4e4e7" : "#18181b", width: 1.5 }
-      },
-      {
+    const varTraces = [];
+    if (data.variogram_x_synth && data.variogram_x_synth.length) {
+      varTraces.push({
         x: data.lags_x,
-        y: data.variogram_x_base,
-        name: "Базовая (X)",
-        mode: "lines",
-        line: { color: dark ? "#52525b" : "#a1a1aa", dash: "dot", width: 1.2 }
-      }
-    ];
-
-    if (data.variogram_z_synth && data.variogram_z_synth.length > 0) {
-      varData.push({
+        y: data.variogram_x_synth,
+        name: 'Латеральная X',
+        mode: 'lines+markers',
+        line: { color: '#2563eb', width: 2 },
+        marker: { size: 5 },
+      });
+    }
+    if (data.single_layer && data.variogram_y_synth && data.variogram_y_synth.length) {
+      varTraces.push({
+        x: data.lags_y,
+        y: data.variogram_y_synth,
+        name: 'Латеральная Y',
+        mode: 'lines+markers',
+        line: { color: '#10b981', width: 2 },
+        marker: { size: 5 },
+      });
+    } else if (!data.single_layer && data.variogram_z_synth && data.variogram_z_synth.length) {
+      varTraces.push({
         x: data.lags_z,
         y: data.variogram_z_synth,
-        name: "Синтетика (Z)",
-        mode: "lines",
-        line: { color: "#0284c7", width: 1.8 }
+        name: 'Вертикальная Z',
+        mode: 'lines+markers',
+        line: { color: '#10b981', width: 2 },
+        marker: { size: 5 },
       });
     }
 
-    const legendTop = {
-      orientation: "h",
-      x: 0,
-      y: 1.02,
-      yanchor: "bottom",
-      bgcolor: "rgba(0,0,0,0)",
-      font: { color: dark ? "#a1a1aa" : "#52525b", size: 10 }
-    };
+    if (data.variogram_x_base && data.variogram_x_base.length) {
+      varTraces.push({
+        x: data.lags_x,
+        y: data.variogram_x_base,
+        name: 'EX1 X (Эталон)',
+        mode: 'lines',
+        line: { color: themeColors.muted, width: 1.5, dash: 'dash' },
+      });
+    }
+    if (!data.single_layer && data.variogram_z_base && data.variogram_z_base.length) {
+      varTraces.push({
+        x: data.lags_z,
+        y: data.variogram_z_base,
+        name: 'EX1 Z (Эталон)',
+        mode: 'lines',
+        line: { color: '#71717a', width: 1.5, dash: 'dot' },
+      });
+    }
 
-    const varLayout = {
-      ...theme,
-      xaxis: { title: "Лаг расстояния h", ...theme.xaxis },
-      yaxis: { title: "Полудисперсия γ(h)", ...theme.yaxis },
-      legend: legendTop
-    };
+    Plotly.newPlot('plot-variograms', varTraces, {
+      paper_bgcolor: themeColors.paper,
+      plot_bgcolor: themeColors.plot,
+      margin: { t: 18, b: 40, l: 52, r: 15 },
+      legend: { orientation: 'h', y: 1.15, font: { color: themeColors.text, size: 10 } },
+      xaxis: { title: 'Лаг (h, ячеек)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+      yaxis: { title: 'Полудисперсия γ(h)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+    }, { responsive: true, displayModeBar: false });
 
-    Plotly.react("plot-variogram", varData, varLayout, { responsive: true });
-
-    const scatterData = [{
-      x: data.base_scatter.poro,
-      y: data.base_scatter.permx,
-      mode: "markers",
-      name: "Базовая",
-      marker: { color: dark ? "#3f3f46" : "#cbd5e1", size: 4, opacity: 0.6 }
-    }];
-
+    const crossTraces = [];
+    if (data.base_scatter) {
+      crossTraces.push({
+        x: data.base_scatter.poro,
+        y: data.base_scatter.permx,
+        mode: 'markers',
+        name: 'Эталон (EX1)',
+        marker: { color: themeColors.muted, size: 5, opacity: 0.4 },
+      });
+    }
     if (data.synth_scatter) {
-      scatterData.push({
+      crossTraces.push({
         x: data.synth_scatter.poro,
         y: data.synth_scatter.permx,
-        mode: "markers",
-        name: STATE.activeModel || "Синтетика",
-        marker: { color: dark ? "#e4e4e7" : "#0f172a", size: 5, opacity: 0.85 }
+        mode: 'markers',
+        name: state.activeModel,
+        marker: { color: '#2563eb', size: 5.5, opacity: 0.72 },
       });
     }
 
-    const crossLayout = {
-      ...theme,
-      xaxis: { title: "Пористость (PORO)", ...theme.xaxis },
-      yaxis: { title: "Проницаемость, мД", type: "log", ...theme.yaxis },
-      legend: legendTop
-    };
-
-    Plotly.react("plot-crossplot", scatterData, crossLayout, { responsive: true });
+    Plotly.newPlot('plot-crossplot', crossTraces, {
+      paper_bgcolor: themeColors.paper,
+      plot_bgcolor: themeColors.plot,
+      margin: { t: 18, b: 40, l: 55, r: 15 },
+      legend: { orientation: 'h', y: 1.15, font: { color: themeColors.text, size: 10 } },
+      xaxis: { title: 'Пористость PORO (д.ед.)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+      yaxis: { title: 'Проницаемость PERMX (мД)', type: 'log', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+    }, { responsive: true, displayModeBar: false });
   } catch (err) {
-    if (err.name === "AbortError") return;
-    console.error("Error rendering QC diagnostics:", err);
+    if (err.name !== 'AbortError') console.error('Failed rendering QC diagnostic', err);
   }
 }
 
-async function renderFlowCurves() {
-  if (!STATE.activeEnsemble) return;
-  const signal = nextSignal("flow");
-  try {
-    const data = await fetchJson(
-      apiUrl("api/flow-curves", {
-        ensemble_id: STATE.activeEnsemble,
-        model_id: STATE.activeModel || ""
-      }),
-      { signal }
-    );
-    const dark = isDarkMode();
-    const theme = getPlotTheme();
-    const timeDays = data.time_days || [];
+// ==========================================
+// Production Flow Curves (Tab 4)
+// ==========================================
 
-    const foprData = [];
-    const fwctData = [];
+async function renderFlowCurves() {
+  const ensId = state.activeEnsemble;
+  const modId = state.activeModel;
+  if (!ensId || !modId) return;
+
+  const themeColors = getPlotlyColors();
+  const signal = nextSignal('flow');
+
+  try {
+    const qs = new URLSearchParams({ ensemble_id: ensId, model_id: modId });
+    const data = await fetchJson(`api/flow-curves?${qs.toString()}`, { signal });
+
+    const fl = data.fluid || {};
+    const wp = getWellPatternLabel(data.well_pattern);
+    document.getElementById('flow-params-banner').textContent =
+      `Вязкость нефти: ${fl.oil_viscosity ?? '-'} сП  ·  Плотность: ${fl.oil_density ?? '-'} кг/м³  ·  P нач.: ${fl.initial_pressure ?? '-'} бар  ·  Система: ${wp}`;
+
+    const foprTraces = [];
+    const fwctTraces = [];
 
     if (data.ensemble) {
-      Object.entries(data.ensemble).forEach(([mid, curves]) => {
-        if (mid === STATE.activeModel) return;
-        foprData.push({
+      Object.entries(data.ensemble).forEach(([mName, curves]) => {
+        if (mName === modId) return;
+        foprTraces.push({
           x: curves.time_days,
           y: curves.FOPR,
-          name: mid,
+          name: mName,
+          mode: 'lines',
+          line: { color: 'rgba(113, 113, 122, 0.35)', width: 1.2 },
           showlegend: false,
-          mode: "lines",
-          hoverinfo: "skip",
-          line: { color: dark ? "rgba(161,161,170,0.18)" : "rgba(100,116,139,0.22)", width: 1 }
         });
-        fwctData.push({
+        fwctTraces.push({
           x: curves.time_days,
-          y: curves.FWCT,
-          name: mid,
+          y: curves.FWCT.map((v) => v * 100),
+          name: mName,
+          mode: 'lines',
+          line: { color: 'rgba(113, 113, 122, 0.35)', width: 1.2 },
           showlegend: false,
-          mode: "lines",
-          hoverinfo: "skip",
-          line: { color: dark ? "rgba(56,189,248,0.18)" : "rgba(2,132,199,0.22)", width: 1 }
         });
       });
     }
 
-    if (data.base && data.base.FOPR && data.base.FOPR.length > 0) {
-      foprData.push({
-        x: timeDays,
+    if (data.base && data.base.FOPR && data.base.FOPR.length) {
+      foprTraces.push({
+        x: data.time_days,
         y: data.base.FOPR,
-        name: "Базовая (EX1)",
-        mode: "lines",
-        line: { color: dark ? "#71717a" : "#64748b", width: 1.5, dash: "dot" }
+        name: 'Исходная (EX1)',
+        mode: 'lines',
+        line: { color: themeColors.muted, width: 2, dash: 'dash' },
       });
-      fwctData.push({
-        x: timeDays,
-        y: data.base.FWCT,
-        name: "Базовая (EX1)",
-        mode: "lines",
-        line: { color: dark ? "#71717a" : "#64748b", width: 1.5, dash: "dot" }
+      fwctTraces.push({
+        x: data.time_days,
+        y: data.base.FWCT.map((v) => v * 100),
+        name: 'Исходная (EX1)',
+        mode: 'lines',
+        line: { color: themeColors.muted, width: 2, dash: 'dash' },
       });
     }
 
     if (data.selected) {
-      foprData.push({
+      foprTraces.push({
         x: data.selected.time_days,
         y: data.selected.FOPR,
-        name: STATE.activeModel || "Синтетика",
-        mode: "lines",
-        line: { color: dark ? "#f4f4f5" : "#0f172a", width: 2.2 }
+        name: `Модель ${modId}`,
+        mode: 'lines+markers',
+        line: { color: '#2563eb', width: 2.5 },
+        marker: { size: 5 },
       });
-      fwctData.push({
+      fwctTraces.push({
         x: data.selected.time_days,
-        y: data.selected.FWCT,
-        name: STATE.activeModel || "Синтетика",
-        mode: "lines",
-        line: { color: "#0284c7", width: 2.2 }
+        y: data.selected.FWCT.map((v) => v * 100),
+        name: `Модель ${modId}`,
+        mode: 'lines+markers',
+        line: { color: '#10b981', width: 2.5 },
+        marker: { size: 5 },
       });
     }
 
-    const legendTop = {
-      orientation: "h",
-      x: 0,
-      y: 1.02,
-      yanchor: "bottom",
-      bgcolor: "rgba(0,0,0,0)",
-      font: { color: dark ? "#a1a1aa" : "#52525b", size: 10 }
-    };
+    Plotly.newPlot('plot-flow-fopr', foprTraces, {
+      paper_bgcolor: themeColors.paper,
+      plot_bgcolor: themeColors.plot,
+      margin: { t: 18, b: 42, l: 55, r: 15 },
+      legend: { orientation: 'h', y: 1.15, font: { color: themeColors.text, size: 10 } },
+      xaxis: { title: 'Время разработки (сутки)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+      yaxis: { title: 'Дебит нефти (м³/сут)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+    }, { responsive: true, displayModeBar: false });
 
-    const foprLayout = {
-      ...theme,
-      xaxis: { title: "Дни разработки", ...theme.xaxis },
-      yaxis: { title: "Дебит нефти, м³/сут", ...theme.yaxis },
-      legend: legendTop
-    };
-
-    const fwctLayout = {
-      ...theme,
-      xaxis: { title: "Дни разработки", ...theme.xaxis },
-      yaxis: { title: "Обводненность", range: [0, 1], ...theme.yaxis },
-      legend: legendTop
-    };
-
-    Plotly.react("plot-fopr", foprData, foprLayout, { responsive: true });
-    Plotly.react("plot-fwct", fwctData, fwctLayout, { responsive: true });
+    Plotly.newPlot('plot-flow-fwct', fwctTraces, {
+      paper_bgcolor: themeColors.paper,
+      plot_bgcolor: themeColors.plot,
+      margin: { t: 18, b: 42, l: 55, r: 15 },
+      legend: { orientation: 'h', y: 1.15, font: { color: themeColors.text, size: 10 } },
+      xaxis: { title: 'Время разработки (сутки)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+      yaxis: { title: 'Обводнённость (%)', range: [0, 100], gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+    }, { responsive: true, displayModeBar: false });
   } catch (err) {
-    if (err.name === "AbortError") return;
-    console.error("Error rendering flow curves:", err);
+    if (err.name !== 'AbortError') console.error('Failed rendering flow curves', err);
   }
 }
 
-async function pollGenerationStatus() {
-  if (isPollingGeneration) return;
-  isPollingGeneration = true;
+// ==========================================
+// Text Files Inspector (Tab 5)
+// ==========================================
 
-  const btn = document.getElementById("btn-generate");
-  const progressMsg = document.getElementById("progress-msg");
-  const progressPct = document.getElementById("progress-pct");
-  const progressBar = document.getElementById("progress-bar");
-  let consecutiveFailures = 0;
+async function loadFileList() {
+  const ensId = state.activeEnsemble;
+  const modId = state.activeModel;
+  if (!ensId || !modId) return;
 
-  const stepPoll = async () => {
-    try {
-      const status = await fetchJson(apiUrl("api/generation-status"));
-      consecutiveFailures = 0;
-
-      const msg = typeof status.message === "string" ? status.message : "Выполняется...";
-      progressMsg.innerText = msg;
-      const pct = status.total_steps > 0 ? Math.round((status.current_step / status.total_steps) * 100) : 0;
-      progressPct.innerText = `${pct}%`;
-      progressBar.style.width = `${pct}%`;
-
-      if (!status.is_running) {
-        isPollingGeneration = false;
-        btn.disabled = false;
-        btn.classList.remove("opacity-50");
-
-        if (msg.startsWith("Error:")) {
-          progressMsg.innerText = "Ошибка генерации на сервере";
-          progressMsg.classList.add("text-red-500");
-        } else {
-          await loadEnsemblesList();
-          if (STATE.activeTab === "tab-files") loadModelFilesList();
-          if (STATE.activeTab === "tab-reservoir") renderReservoirViews();
-          if (STATE.activeTab === "tab-3d") render3DMesh();
-          if (STATE.activeTab === "tab-qc") renderQcDiagnostic();
-          if (STATE.activeTab === "tab-flow") renderFlowCurves();
-          progressMsg.innerText = "Готово";
-          progressMsg.classList.remove("text-red-500");
-        }
-        return;
-      }
-      setTimeout(stepPoll, 600);
-    } catch (err) {
-      consecutiveFailures += 1;
-      if (consecutiveFailures < 3) {
-        setTimeout(stepPoll, 1200);
-        return;
-      }
-      isPollingGeneration = false;
-      btn.disabled = false;
-      btn.classList.remove("opacity-50");
-      progressMsg.innerText = err.message || "Потеряна связь с сервером";
-      progressMsg.classList.add("text-red-500");
-    }
-  };
-
-  setTimeout(stepPoll, 500);
-}
-
-async function startBatchGeneration() {
-  const btn = document.getElementById("btn-generate");
-  const progressBox = document.getElementById("progress-container");
-  const progressMsg = document.getElementById("progress-msg");
-  const progressPct = document.getElementById("progress-pct");
-  const progressBar = document.getElementById("progress-bar");
-
-  btn.disabled = true;
-  btn.classList.add("opacity-50");
-  progressBox.classList.remove("hidden");
-  progressMsg.classList.remove("text-red-500");
-  progressMsg.innerText = "Запуск...";
-  progressPct.innerText = "0%";
-  progressBar.style.width = "0%";
-
-  const payload = {
-    n_models: parseInt(document.getElementById("param-n-models").value, 10),
-    rx: parseFloat(document.getElementById("param-rx").value),
-    ry: parseFloat(document.getElementById("param-rx").value),
-    rz: parseFloat(document.getElementById("param-rz").value),
-    perturbation_fraction: parseFloat(document.getElementById("param-perturb").value),
-    corr_factor: parseFloat(document.getElementById("param-corr").value),
-    aniso_z: parseFloat(document.getElementById("param-aniso").value),
-    sim_engine: document.getElementById("sim-engine").value,
-    run_simulation: true,
-    base_seed: Math.floor(Math.random() * 100000)
-  };
+  const container = document.getElementById('file-tree-container');
+  const signal = nextSignal('fileList');
 
   try {
-    await fetchJson(apiUrl("api/generate"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-    pollGenerationStatus();
-  } catch (err) {
-    if (err.status === 409) {
-      progressMsg.innerText = "Генерация уже запущена, подключаюсь...";
-      pollGenerationStatus();
+    const qs = new URLSearchParams({ ensemble_id: ensId, model_id: modId });
+    const files = await fetchJson(`api/file-list?${qs.toString()}`, { signal });
+
+    document.getElementById('file-count-badge').textContent = `${files.length} файлов`;
+    container.innerHTML = '';
+
+    if (files.length === 0) {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'p-4 text-center';
+      emptyEl.style.color = 'var(--text-muted)';
+      emptyEl.textContent = 'Файлы не найдены';
+      container.appendChild(emptyEl);
       return;
     }
-    btn.disabled = false;
-    btn.classList.remove("opacity-50");
-    progressMsg.innerText = err.message || "Ошибка запуска";
-    progressMsg.classList.add("text-red-500");
+
+    let firstButton = null;
+    files.forEach((f) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'file-tree-item w-full text-left px-2.5 py-1.5 rounded flex items-center justify-between text-xs transition-colors';
+      item.dataset.relPath = f.rel_path;
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'truncate font-medium';
+      nameSpan.style.color = 'var(--text-primary)';
+      nameSpan.textContent = f.name;
+
+      const sizeSpan = document.createElement('span');
+      sizeSpan.className = 'text-[10px] shrink-0 ml-2';
+      sizeSpan.style.color = 'var(--text-muted)';
+      sizeSpan.textContent = `${(f.size_bytes / 1024).toFixed(1)}K`;
+
+      item.appendChild(nameSpan);
+      item.appendChild(sizeSpan);
+      item.addEventListener('click', () => loadFileContent(f.rel_path, item));
+      container.appendChild(item);
+
+      if (!firstButton) firstButton = { relPath: f.rel_path, el: item };
+    });
+
+    if (firstButton) {
+      await loadFileContent(firstButton.relPath, firstButton.el);
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      console.error('Failed loading file list', err);
+    }
   }
+}
+
+async function loadFileContent(relPath, btnElement) {
+  state.activeFileRelPath = relPath;
+
+  document.querySelectorAll('.file-tree-item').forEach((b) => {
+    b.style.background = 'transparent';
+    b.style.borderLeft = '2px solid transparent';
+  });
+  if (btnElement) {
+    btnElement.style.background = 'var(--surface-hover)';
+    btnElement.style.borderLeft = '2px solid var(--text-primary)';
+  }
+
+  const signal = nextSignal('fileContent');
+  try {
+    const qs = new URLSearchParams({
+      ensemble_id: state.activeEnsemble,
+      model_id: state.activeModel,
+      rel_path: relPath,
+    });
+    const data = await fetchJson(`api/file-content?${qs.toString()}`, { signal });
+
+    document.getElementById('active-filename').textContent = data.filename;
+    document.getElementById('active-filesize').textContent = `${(data.size_bytes / 1024).toFixed(1)} KB`;
+    document.getElementById('active-file-trunc').classList.toggle('hidden', !data.truncated);
+
+    const lines = data.content.split('\n');
+    const gutter = document.getElementById('code-gutter');
+    const codeEl = document.getElementById('code-content');
+    gutter.textContent = lines.map((_, idx) => String(idx + 1)).join('\n');
+    codeEl.textContent = data.content;
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      console.error('Failed loading file content', err);
+    }
+  }
+}
+
+// ==========================================
+// Generation Workflow
+// ==========================================
+
+async function startBatchGeneration() {
+  if (state.isGenerating) return;
+
+  const payload = {
+    mode: state.mode,
+    n_models: parseInt(document.getElementById('input-n-models').value, 10),
+    variogram_type: document.getElementById('input-variogram').value,
+    rx: parseFloat(document.getElementById('input-rx').value),
+    ry: parseFloat(document.getElementById('input-rx').value),
+    rz: parseFloat(document.getElementById('input-rz').value),
+    perturbation_fraction: parseFloat(document.getElementById('input-perturb').value) / 100.0,
+    corr_factor: parseFloat(document.getElementById('input-corr').value),
+    aniso_z: parseFloat(document.getElementById('input-aniso').value),
+    sim_engine: document.getElementById('input-sim-engine').value,
+    run_simulation: true,
+    base_seed: Math.floor(Math.random() * 10000) + 1,
+  };
+
+  if (state.mode === 'builder') {
+    const g = getBuilderGridValues();
+    if (g.totalCells > state.maxWebCells) {
+      return;
+    }
+    payload.domain_x_m = g.domain_x_m;
+    payload.domain_y_m = g.domain_y_m;
+    payload.domain_z_m = g.domain_z_m;
+    payload.dxy_m = g.dxy_m;
+    payload.dz_mode = g.dz_mode;
+    payload.collector_preset = document.getElementById('preset-selector').value;
+    payload.oil_viscosity = parseFloat(document.getElementById('input-oil-viscosity').value) || 2.5;
+    payload.oil_density = parseFloat(document.getElementById('input-oil-density').value) || 840;
+    payload.initial_pressure = parseFloat(document.getElementById('input-initial-pressure').value) || 250;
+    payload.well_pattern = document.getElementById('builder-well-pattern').value;
+  } else {
+    payload.deck_source = state.deckSource;
+    if (state.deckSource === 'upload') {
+      if (!state.uploadedDeck || !state.uploadedDeck.upload_id) {
+        const statusEl = document.getElementById('upload-status-card');
+        statusEl.textContent = 'Сначала выберите и загрузите ZIP-архив модели (.DATA + .INC)';
+        statusEl.style.color = '#dc2626';
+        return;
+      }
+      payload.upload_id = state.uploadedDeck.upload_id;
+    }
+  }
+
+  state.isGenerating = true;
+  const btn = document.getElementById('btn-generate');
+  btn.disabled = true;
+  btn.textContent = 'Генерация...';
+
+  const progContainer = document.getElementById('gen-progress-container');
+  progContainer.classList.remove('hidden');
+  document.getElementById('gen-progress-bar').style.width = '5%';
+  document.getElementById('gen-progress-pct').textContent = '5%';
+  document.getElementById('gen-progress-text').textContent = 'Запуск...';
+
+  try {
+    const data = await fetchJson('api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (data.status === 'started') {
+      pollGenerationStatus(data.ensemble_id);
+    }
+  } catch (err) {
+    console.error('Generation start error:', err);
+    document.getElementById('gen-progress-text').textContent = `Ошибка: ${err.message}`;
+    resetGenerateBtn();
+  }
+}
+
+function pollGenerationStatus(expectedEnsembleId) {
+  if (state.pollTimer) clearInterval(state.pollTimer);
+
+  state.pollTimer = setInterval(async () => {
+    try {
+      const st = await fetchJson('api/generation-status');
+      const pct = st.total_steps > 0 ? Math.round((st.current_step / st.total_steps) * 100) : 0;
+
+      document.getElementById('gen-progress-bar').style.width = `${Math.max(pct, 10)}%`;
+      document.getElementById('gen-progress-pct').textContent = `${pct}%`;
+      document.getElementById('gen-progress-text').textContent = st.message;
+
+      if (!st.is_running) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        document.getElementById('gen-progress-bar').style.width = '100%';
+        document.getElementById('gen-progress-pct').textContent = '100%';
+
+        if (st.last_result && st.last_result.success) {
+          state.activeEnsemble = expectedEnsembleId;
+          await loadEnsembles();
+        }
+        setTimeout(() => {
+          document.getElementById('gen-progress-container').classList.add('hidden');
+        }, 1200);
+        resetGenerateBtn();
+      }
+    } catch (err) {
+      console.error('Status polling failed', err);
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+      resetGenerateBtn();
+    }
+  }, 500);
+}
+
+function resetGenerateBtn() {
+  state.isGenerating = false;
+  const btn = document.getElementById('btn-generate');
+  btn.disabled = false;
+  btn.style.opacity = '1';
+  btn.textContent = 'Сгенерировать ансамбль';
+  updateGridCalculation();
 }

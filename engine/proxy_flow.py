@@ -113,16 +113,23 @@ class ReservoirProxySimulator:
 
         # Precompute Peaceman well indices per perforated cell
         r_eq = 0.14 * np.sqrt(self.dx ** 2 + self.dy ** 2)
-        peaceman_denom = np.log(r_eq / 0.1) + 1e-3
+        peaceman_denom = max(0.5, np.log(r_eq / 0.1) + 1e-3)
+        total_pv = float(np.sum(cell_pv))
+        n_prods = max(1, sum(1 for w in wells_config if w["type"] != "INJ"))
+        n_injs = max(1, sum(1 for w in wells_config if w["type"] == "INJ"))
         well_specs = []
         for w in wells_config:
-            wi = int(np.clip(w["i"] - 1, 0, nx - 1))
-            wj = int(np.clip(w["j"] - 1, 0, ny - 1))
-            k1 = int(np.clip(w.get("k1", 1) - 1, 0, nz - 1))
-            k2 = int(np.clip(w.get("k2", nz) - 1, 0, nz - 1))
+            offset = 0 if w.get("zero_based") else 1
+            wi = int(np.clip(w["i"] - offset, 0, nx - 1))
+            wj = int(np.clip(w["j"] - offset, 0, ny - 1))
+            k1 = int(np.clip(w.get("k1", 1 - offset) - offset, 0, nz - 1))
+            k2 = int(np.clip(w.get("k2", nz - offset) - offset, 0, nz - 1))
             ks = np.arange(k1, k2 + 1)
             kh = np.sqrt(kx_safe[ks, wj, wi] * ky_safe[ks, wj, wi])
             wi_factors = conv * 2.0 * np.pi * kh * self.dz / peaceman_denom
+            is_inj = w["type"] == "INJ"
+            default_bhp = round(self.p_init * (1.18 if is_inj else 0.82), 2)
+            default_rate = max(120.0, total_pv / ((n_injs if is_inj else n_prods) * 220.0))
             well_specs.append({
                 "name": w["name"],
                 "type": w["type"],
@@ -131,13 +138,12 @@ class ReservoirProxySimulator:
                 "ks": ks,
                 "cells": grid_idx[ks, wj, wi],
                 "wi_factors": wi_factors,
-                "target": w.get("target_rate", 30.0)
+                "target": float(w.get("target_rate", default_rate)),
+                "bhp": float(w.get("bhp", default_bhp)),
             })
 
         # Effective compressibility storage term (bar^-1) for transient decline
         c_total = 1.5e-4
-        p_bhp_prod = 205.0
-        p_bhp_inj = 295.0
 
         results = {
             "time_days": timesteps_days,
@@ -182,12 +188,12 @@ class ReservoirProxySimulator:
                     mob_inj = np.maximum(krw[ws["ks"], ws["wj"], ws["wi"]] / self.mu_w + 0.25 / self.mu_w, 0.2)
                     wi_mob = ws["wi_factors"] * mob_inj
                     diag[cells] += wi_mob
-                    rhs[cells] += wi_mob * p_bhp_inj
+                    rhs[cells] += wi_mob * ws["bhp"]
                 else:
                     mob_prod = total_mob[ws["ks"], ws["wj"], ws["wi"]]
                     wi_mob = ws["wi_factors"] * mob_prod
                     diag[cells] += wi_mob
-                    rhs[cells] += wi_mob * p_bhp_prod
+                    rhs[cells] += wi_mob * ws["bhp"]
 
             rows = np.concatenate([x_l, x_r, y_l, y_r, z_l, z_r, np.arange(self.n_cells)])
             cols = np.concatenate([x_r, x_l, y_r, y_l, z_r, z_l, np.arange(self.n_cells)])
@@ -209,8 +215,7 @@ class ReservoirProxySimulator:
 
                 if ws["type"] == "INJ":
                     mob_inj = np.maximum(krw[ks, wj, wi] / self.mu_w + 0.25 / self.mu_w, 0.2)
-                    q_cells = ws["wi_factors"] * mob_inj * np.maximum(0.0, p_bhp_inj - p_cell)
-                    # Cap at target injection rate if exceeded
+                    q_cells = ws["wi_factors"] * mob_inj * np.maximum(0.0, ws["bhp"] - p_cell)
                     tot = float(np.sum(q_cells))
                     if tot > ws["target"] and tot > 0:
                         q_cells = q_cells * (ws["target"] / tot)
@@ -220,9 +225,8 @@ class ReservoirProxySimulator:
                     well_bhps[ws["name"]] = float(np.mean(p_cell + q_cells / np.maximum(ws["wi_factors"] * mob_inj, 1e-4)))
                 else:
                     mob_prod = total_mob[ks, wj, wi]
-                    q_cells = ws["wi_factors"] * mob_prod * np.maximum(0.0, p_cell - p_bhp_prod)
+                    q_cells = ws["wi_factors"] * mob_prod * np.maximum(0.0, p_cell - ws["bhp"])
                     tot = float(np.sum(q_cells))
-                    # Cap only at high surface choke (3.0 * target) so permeability directly controls early/mid rate
                     max_liq = ws["target"] * 3.0
                     if tot > max_liq and tot > 0:
                         q_cells = q_cells * (max_liq / tot)
@@ -232,7 +236,7 @@ class ReservoirProxySimulator:
                     qo = float(np.sum(q_cells * (1.0 - fw_c)))
                     well_water_rates[ws["name"]] = qw
                     well_oil_rates[ws["name"]] = qo
-                    well_bhps[ws["name"]] = float(np.mean(np.maximum(50.0, p_cell - q_cells / np.maximum(ws["wi_factors"] * mob_prod, 1e-4))))
+                    well_bhps[ws["name"]] = float(np.mean(np.maximum(20.0, p_cell - q_cells / np.maximum(ws["wi_factors"] * mob_prod, 1e-4))))
 
             # Explicit upwind saturation advection with CFL sub-stepping
             flux_x = (geom_tx * mob_x) * (p[:, :, :-1] - p[:, :, 1:])

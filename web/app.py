@@ -1,14 +1,15 @@
 """
-FastAPI Backend for OPM-Synth Studio.
-Provides REST APIs for 3D/2D reservoir visualization, batch generation,
-validation diagnostics, file inspection, and text file export (ZIP / .DATA / .INC).
+FastAPI Backend for SynthFlowGen ("Программа-генератор учебных гидродинамических моделей").
+Provides REST APIs for 3D/2D reservoir visualization, Cartesian builder & ZIP deck upload,
+batch ensemble generation, validation diagnostics, file inspection, and export (ZIP / .DATA / .INC).
 """
 
 from contextlib import asynccontextmanager
 import csv
 from datetime import datetime
-import logging
+import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -16,11 +17,11 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Tuple
 import uuid
 import zipfile
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -28,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import numpy as np
 
+from engine.deck_builder import MAX_WEB_CELLS, compute_builder_grid, parse_deck_simulation_params
 from engine.deck_io import DeckParser
 from engine.geostats import GeostatisticalEngine
 from engine.opm_runner import OpmFlowRunner
@@ -35,7 +37,7 @@ from engine.proxy_flow import ReservoirProxySimulator
 from engine.validator import ReservoirValidator
 from generator import SyntheticDataGenerator
 
-logger = logging.getLogger("opm_synth")
+logger = logging.getLogger("synthflowgen")
 
 # ==========================================
 # Constants, Paths & Security Configuration
@@ -43,6 +45,7 @@ logger = logging.getLogger("opm_synth")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = BASE_DIR / "output"
+UPLOADS_DIR = OUTPUT_DIR / "_uploads"
 primary_deck = BASE_DIR / "data" / "baseline_deck" / "HEAD_OF_MODEL_1.DATA"
 fallback_deck = BASE_DIR / "Материалы для работы" / "HEAD_OF_MODEL_1.DATA"
 BASE_MODEL_PATH = primary_deck if primary_deck.is_file() else fallback_deck
@@ -50,10 +53,15 @@ BASE_MODEL_PATH = primary_deck if primary_deck.is_file() else fallback_deck
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 ALLOWED_PROPERTIES = {"PORO", "PERMX", "PERMY", "PERMZ", "NTG"}
 ALLOWED_TEXT_EXTS = {".data", ".inc", ".sch", ".csv", ".json"}
+ALLOWED_UPLOAD_EXTS = {".data", ".inc", ".sch", ".txt", ".grdecl"}
 MAX_PREVIEW_BYTES = 10 * 1024 * 1024  # 10 MB cap for /api/file-content
+MAX_ZIP_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB compressed zip limit
+MAX_ZIP_UNCOMPRESSED_BYTES = 25 * 1024 * 1024  # 25 MB uncompressed cap
+MAX_ZIP_FILES = 200
 MAX_MODELS_LIMIT = int(os.environ.get("MAX_MODELS", "50"))
 MAX_KEPT_ENSEMBLES = int(os.environ.get("MAX_KEPT_ENSEMBLES", "5"))
-GENERATE_COOLDOWN_SEC = float(os.environ.get("GENERATE_COOLDOWN_SEC", "5.0"))
+MAX_KEPT_UPLOADS = 5
+GENERATE_COOLDOWN_SEC = float(os.environ.get("GENERATE_COOLDOWN_SEC", "3.0"))
 
 generator_instance: Optional[SyntheticDataGenerator] = None
 try:
@@ -99,13 +107,79 @@ def _safe_path(base: Path, *parts: str, allow_base: bool = False) -> Path:
     return target_resolved
 
 
+def _load_manifest(ensemble_id: str) -> Tuple[Path, Dict]:
+    _validate_id(ensemble_id, "ensemble_id")
+    ens_dir = _safe_path(OUTPUT_DIR, ensemble_id)
+    manifest_file = _safe_path(ens_dir, "manifest.json")
+    if not manifest_file.is_file():
+        raise HTTPException(status_code=404, detail="Ensemble not found")
+    try:
+        info = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        raise HTTPException(status_code=422, detail="Corrupted ensemble manifest")
+    return ens_dir, info
+
+
+def _load_model_property(
+    ens_dir: Path,
+    model_id: str,
+    manifest: Dict,
+    prop: str,
+) -> Tuple[np.ndarray, Tuple[int, int, int]]:
+    """Loads a 3D property cube (Nz, Ny, Nx) for any model (builder, EX1, or uploaded deck)."""
+    _validate_id(model_id, "model_id")
+    dimens_raw = manifest.get("dimens") or [15, 15, 6]
+    nx, ny, nz = int(dimens_raw[0]), int(dimens_raw[1]), int(dimens_raw[2])
+    model_dir = _safe_path(ens_dir, model_id)
+    if not model_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Model folder not found")
+
+    candidates = [
+        _safe_path(model_dir, "LIBRARY_OF_MODULS", f"{model_id}_{prop}.inc"),
+        _safe_path(model_dir, "LIBRARY_OF_MODULS", f"EX1_{prop}.inc"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                _, arr = DeckParser.parse_include_array(cand, expected_size=nx * ny * nz)
+                return arr.reshape((nz, ny, nx)), (nx, ny, nz)
+            except (ValueError, OSError):
+                raise HTTPException(status_code=422, detail="Invalid or corrupted model property file")
+
+    data_file = _safe_path(model_dir, f"{model_id}.DATA")
+    if data_file.is_file():
+        try:
+            loaded = DeckParser.load_reservoir_model(data_file)
+            arr_3d = loaded["properties"].get(prop)
+            if arr_3d is not None:
+                return arr_3d, loaded["dimens"]
+        except (ValueError, OSError):
+            raise HTTPException(status_code=422, detail="Invalid or corrupted model deck")
+
+    raise HTTPException(status_code=404, detail=f"Property {prop} not found for {model_id}")
+
+
 def _ensure_initial_ensemble() -> None:
-    """Seeds an initial 3-model demo ensemble if output/ has no valid runs."""
+    """Seeds an initial 3-model educational builder ensemble if output/ has no valid runs."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    has_any = any(d.is_dir() and (d / "manifest.json").is_file() for d in OUTPUT_DIR.iterdir())
+    has_any = any(
+        d.is_dir() and d.name.startswith("ensemble_") and (d / "manifest.json").is_file()
+        for d in OUTPUT_DIR.iterdir()
+    )
     if not has_any and generator_instance is not None:
         try:
             generator_instance.generate_ensemble(
+                mode="builder",
+                domain_x_m=1000.0,
+                domain_y_m=1000.0,
+                domain_z_m=4.0,
+                dxy_m=50.0,
+                dz_mode="0.4",
+                oil_viscosity=2.5,
+                oil_density=840.0,
+                initial_pressure=250.0,
+                well_pattern="five_spot",
+                collector_preset="sandstone",
                 n_models=3,
                 rx=4.0,
                 ry=4.0,
@@ -116,7 +190,7 @@ def _ensure_initial_ensemble() -> None:
                 run_simulation=True,
                 sim_engine="proxy",
                 base_seed=42,
-                output_dir=OUTPUT_DIR / "ensemble_demo"
+                output_dir=OUTPUT_DIR / "ensemble_demo",
             )
         except Exception as exc:
             logger.warning("Failed seeding initial demo ensemble: %s", exc)
@@ -134,11 +208,19 @@ def _cleanup_old_ensembles(max_keep: int = MAX_KEPT_ENSEMBLES) -> None:
         if (d / "manifest.json").is_file():
             finished.append(d)
         elif (now - d.stat().st_mtime) > 600:
-            # Clean orphaned partial runs older than 10 minutes
             shutil.rmtree(d, ignore_errors=True)
 
     finished.sort(key=lambda d: d.stat().st_mtime, reverse=True)
     for old_dir in finished[max_keep:]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _cleanup_old_uploads(max_keep: int = MAX_KEPT_UPLOADS) -> None:
+    if not UPLOADS_DIR.is_dir():
+        return
+    dirs = [d for d in UPLOADS_DIR.iterdir() if d.is_dir()]
+    dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+    for old_dir in dirs[max_keep:]:
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
@@ -150,8 +232,8 @@ async def lifespan(_app: FastAPI):
 
 ENABLE_API_DOCS = os.environ.get("ENABLE_API_DOCS", "").lower() in {"1", "true"}
 app = FastAPI(
-    title="OPM-Synth Studio API",
-    version="1.1.0",
+    title="SynthFlowGen API",
+    version="2.0.0",
     lifespan=lifespan,
     docs_url="/docs" if ENABLE_API_DOCS else None,
     redoc_url="/redoc" if ENABLE_API_DOCS else None,
@@ -190,11 +272,27 @@ generation_status = {
     "current_step": 0,
     "total_steps": 0,
     "message": "Idle",
-    "last_result": None
+    "last_result": None,
 }
 
 
 class GenerateRequest(BaseModel):
+    mode: Literal["builder", "deck"] = "builder"
+    # Submodule 1: Cartesian educational builder
+    domain_x_m: float = Field(default=1000.0, ge=100.0, le=5000.0)
+    domain_y_m: float = Field(default=1000.0, ge=100.0, le=5000.0)
+    domain_z_m: float = Field(default=4.0, ge=0.4, le=100.0)
+    dxy_m: float = Field(default=50.0, ge=25.0, le=200.0)
+    dz_mode: Literal["single", "0.4", "0.2", "0.1"] = "0.4"
+    oil_viscosity: float = Field(default=2.5, ge=0.2, le=200.0)
+    oil_density: float = Field(default=840.0, ge=600.0, le=1050.0)
+    initial_pressure: float = Field(default=250.0, ge=30.0, le=700.0)
+    well_pattern: Literal["five_spot", "inverted_five_spot", "line_drive", "peripheral"] = "five_spot"
+    collector_preset: Literal["sandstone", "carbonate", "shaly"] = "sandstone"
+    # Submodule 2: Ready Eclipse deck
+    deck_source: Literal["ex1", "upload"] = "ex1"
+    upload_id: Optional[str] = None
+    # Shared geostatistics & hydrodynamics
     n_models: int = Field(default=5, ge=1, le=MAX_MODELS_LIMIT)
     rx: float = Field(default=4.0, ge=0.5, le=15.0)
     ry: float = Field(default=4.0, ge=0.5, le=15.0)
@@ -213,39 +311,168 @@ def health_check():
     """Health check endpoint; returns 503 if baseline model failed to initialize."""
     if generator_instance is None:
         raise HTTPException(status_code=503, detail="Service unavailable: baseline model not loaded")
-    return {"status": "ok", "base_model_loaded": True}
+    return {"status": "ok", "base_model_loaded": True, "app": "SynthFlowGen"}
 
 
 @app.get("/api/system")
 def get_system_info():
-    """Returns environment status (cached OPM flow availability, base model metadata)."""
+    """Returns environment status (cached OPM flow availability, base model metadata, grid budget)."""
     raw_opm = OpmFlowRunner.detect_flow_installation()
     safe_opm = {
         "available": bool(raw_opm.get("available", False)),
         "engine": raw_opm.get("engine", "none"),
-        "description": raw_opm.get("description", "")
+        "description": raw_opm.get("description", ""),
     }
-    base_loaded = generator_instance is not None
+    base_loaded = generator_instance is not None and generator_instance.base_model is not None
     dimens = generator_instance.base_model["dimens"] if base_loaded else (0, 0, 0)
     props = list(generator_instance.base_model["properties"].keys()) if base_loaded else []
 
     return {
+        "app_name": "SynthFlowGen",
         "status": "ready" if base_loaded else "degraded",
+        "max_web_cells": MAX_WEB_CELLS,
+        "max_models": MAX_MODELS_LIMIT,
         "base_model": {
             "loaded": base_loaded,
             "title": generator_instance.base_model["meta"].get("title", "") if base_loaded else "",
             "dimens": dimens,
-            "properties": props
+            "properties": props,
         },
         "opm_flow": safe_opm,
-        "calibration": generator_instance.calibration if base_loaded else {}
+        "calibration": generator_instance.calibration if base_loaded else {},
     }
+
+
+@app.post("/api/upload-model")
+async def upload_base_model(request: Request, file: UploadFile = File(...)):
+    """Safely receives and parses a user-uploaded .ZIP Eclipse model for Submodule 2."""
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _rate_limit_lock:
+        last_ts = _rate_limit_last.get(f"upload:{client_ip}", 0.0)
+        if (now - last_ts) < 2.0:
+            raise HTTPException(status_code=429, detail="Слишком частая загрузка. Подождите пару секунд.")
+        _rate_limit_last[f"upload:{client_ip}"] = now
+
+    orig_name = file.filename or "model.zip"
+    if not orig_name.lower().endswith(".zip"):
+        raise HTTPException(status_code=400, detail="Поддерживаются только архивы формата .zip")
+
+    raw_bytes = await file.read(MAX_ZIP_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > MAX_ZIP_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="ZIP-архив превышает максимальный размер 5 МБ")
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Пустой файл архива")
+
+    upload_id = f"up_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    upload_dir = _safe_path(UPLOADS_DIR, upload_id)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="Повреждённый ZIP-архив")
+
+        with zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ZIP_FILES:
+                raise HTTPException(status_code=400, detail=f"Слишком много файлов в архиве (макс. {MAX_ZIP_FILES})")
+
+            total_uncompressed = 0
+            extracted_files: List[Path] = []
+            for info in infos:
+                if info.is_dir():
+                    continue
+                # Reject symlinks via Unix external_attr
+                mode_bits = (info.external_attr >> 16) & 0o170000
+                if mode_bits == 0o120000:
+                    raise HTTPException(status_code=400, detail="Символические ссылки в архиве запрещены")
+
+                raw_rel = info.filename.replace("\\", "/")
+                parts = [p for p in raw_rel.split("/") if p]
+                if not parts or any(p in {".", ".."} for p in parts) or raw_rel.startswith("/") or ":" in parts[0]:
+                    raise HTTPException(status_code=400, detail="Небезопасный путь внутри архива")
+                if "__MACOSX" in parts or any(p.startswith(".") for p in parts):
+                    continue
+
+                if info.file_size > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise HTTPException(status_code=400, detail="Слишком большой файл внутри архива")
+                if info.file_size > 100_000 and info.compress_size > 0 and (info.file_size / info.compress_size) > 100:
+                    raise HTTPException(status_code=400, detail="Подозрительная степень сжатия в архиве")
+
+                total_uncompressed += info.file_size
+                if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise HTTPException(status_code=400, detail="Распакованный архив превышает лимит 25 МБ")
+
+                ext = Path(parts[-1]).suffix.lower()
+                if ext not in ALLOWED_UPLOAD_EXTS:
+                    continue
+
+                dest = _safe_path(upload_dir, *parts)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, dest.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                extracted_files.append(dest)
+
+        data_files = sorted(
+            [p for p in extracted_files if p.suffix.lower() == ".data"],
+            key=lambda p: (len(p.relative_to(upload_dir).parts), p.name),
+        )
+        if not data_files:
+            raise HTTPException(status_code=400, detail="Внутри ZIP-архива не найден главный файл .DATA")
+
+        master_data = data_files[0]
+        try:
+            loaded = DeckParser.load_reservoir_model(master_data)
+            sim_params = parse_deck_simulation_params(master_data)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Не удалось прочитать модель Eclipse: {exc}")
+
+        dimens = loaded.get("dimens")
+        props = list(loaded.get("properties", {}).keys())
+        if not dimens or len(dimens) != 3:
+            raise HTTPException(status_code=422, detail="В файле .DATA не найдена секция DIMENS")
+        nx, ny, nz = int(dimens[0]), int(dimens[1]), int(dimens[2])
+        if nx * ny * nz > MAX_WEB_CELLS or nx * ny * nz <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Размер сетки {nx}×{ny}×{nz} ({nx * ny * nz} ячеек) превышает веб-лимит {MAX_WEB_CELLS}",
+            )
+        if "PORO" not in props:
+            raise HTTPException(status_code=422, detail="В модели отсутствует массив пористости PORO")
+
+        safe_label = re.sub(r"[^A-Za-z0-9_.\-\sа-яА-ЯёЁ]", "_", Path(orig_name).name)[:80]
+        meta = {
+            "upload_id": upload_id,
+            "filename": safe_label,
+            "master_rel_path": master_data.relative_to(upload_dir).as_posix(),
+            "dimens": [nx, ny, nz],
+            "properties": props,
+            "cell_size_m": {"dx": sim_params["dx"], "dy": sim_params["dy"], "dz": sim_params["dz"]},
+            "fluid": {
+                "oil_density": sim_params["oil_density"],
+                "oil_viscosity": sim_params["oil_viscosity"],
+                "initial_pressure": sim_params["initial_pressure"],
+            },
+            "n_wells": len(sim_params["wells"]),
+        }
+        (upload_dir / "upload_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        _cleanup_old_uploads()
+        return meta
+    except HTTPException:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        logger.exception("Upload failed: %s", exc)
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail="Ошибка при распаковке загруженной модели")
 
 
 @app.get("/api/base-slice")
 def get_base_slice(property_name: str = "PORO", layer_k: int = 1):
-    """Returns 2D slice for baseline model layer K (1-indexed)."""
-    if not generator_instance:
+    """Returns 2D slice for built-in baseline EX1 model layer K (1-indexed)."""
+    if not generator_instance or not generator_instance.base_model:
         raise HTTPException(status_code=503, detail="Base model not initialized")
 
     prop = property_name.upper()
@@ -267,14 +494,14 @@ def get_base_slice(property_name: str = "PORO", layer_k: int = 1):
         "nx": nx,
         "min": float(np.min(arr_3d)),
         "max": float(np.max(arr_3d)),
-        "data": slice_2d.tolist()
+        "data": slice_2d.tolist(),
     }
 
 
 @app.get("/api/base-3d")
 def get_base_3d(property_name: str = "PORO"):
-    """Returns 3D flat grid points (X, Y, Z, Value) for baseline model."""
-    if not generator_instance:
+    """Returns 3D flat grid points (X, Y, Z, Value) for built-in baseline EX1 model."""
+    if not generator_instance or not generator_instance.base_model:
         raise HTTPException(status_code=503, detail="Base model not initialized")
 
     prop = property_name.upper()
@@ -289,60 +516,82 @@ def get_base_3d(property_name: str = "PORO"):
 
     return {
         "property": prop,
-        "nx": nx, "ny": ny, "nz": nz,
+        "nx": nx,
+        "ny": ny,
+        "nz": nz,
         "x": x_coords.flatten().tolist(),
         "y": y_coords.flatten().tolist(),
         "z": z_coords.flatten().tolist(),
-        "values": [round(float(v), 4) for v in arr_3d.flatten()]
+        "values": [round(float(v), 4) for v in arr_3d.flatten()],
     }
 
 
 @app.get("/api/model-3d")
 def get_model_3d(ensemble_id: str, model_id: str, property_name: str = "PORO"):
-    """Returns 3D flat grid points (X, Y, Z, Value) for a generated synthetic model."""
-    _validate_id(ensemble_id, "ensemble_id")
-    _validate_id(model_id, "model_id")
+    """Returns 3D grid points (X, Y, Z, Value) and metadata for a generated synthetic model."""
     prop = property_name.upper()
     if prop not in ALLOWED_PROPERTIES:
         raise HTTPException(status_code=400, detail="Unsupported property name")
 
-    inc_file = f"EX1_{prop}.inc"
-    target_path = _safe_path(OUTPUT_DIR, ensemble_id, model_id, "LIBRARY_OF_MODULS", inc_file)
-    if not target_path.is_file():
-        raise HTTPException(status_code=404, detail="Model property file not found")
+    ens_dir, manifest = _load_manifest(ensemble_id)
+    arr_3d, (nx, ny, nz) = _load_model_property(ens_dir, model_id, manifest, prop)
 
-    nx, ny, nz = generator_instance.base_model["dimens"] if generator_instance else (15, 15, 6)
-    try:
-        _, arr = DeckParser.parse_include_array(target_path, expected_size=nx * ny * nz)
-        arr_3d = arr.reshape((nz, ny, nx))
-    except (ValueError, OSError):
-        raise HTTPException(status_code=422, detail="Invalid or corrupted model property file")
-
+    cell_m = manifest.get("cell_size_m") or {"dx": 50.0, "dy": 50.0, "dz": 5.0}
     z_coords, y_coords, x_coords = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing="ij")
+
+    x_flat = x_coords.flatten()
+    y_flat = y_coords.flatten()
+    z_flat = z_coords.flatten()
+    v_flat = arr_3d.flatten()
+
+    total = len(v_flat)
+    downsampled = False
+    if total > 12_000:
+        stride = max(2, int(np.ceil(total / 12_000)))
+        x_flat = x_flat[::stride]
+        y_flat = y_flat[::stride]
+        z_flat = z_flat[::stride]
+        v_flat = v_flat[::stride]
+        downsampled = True
 
     return {
         "property": prop,
         "model_id": model_id,
-        "nx": nx, "ny": ny, "nz": nz,
-        "x": x_coords.flatten().tolist(),
-        "y": y_coords.flatten().tolist(),
-        "z": z_coords.flatten().tolist(),
-        "values": [round(float(v), 4) for v in arr_3d.flatten()]
+        "nx": nx,
+        "ny": ny,
+        "nz": nz,
+        "dx": float(cell_m.get("dx", 50.0)),
+        "dy": float(cell_m.get("dy", 50.0)),
+        "dz": float(cell_m.get("dz", 5.0)),
+        "wells": manifest.get("wells", []),
+        "downsampled": downsampled,
+        "x": x_flat.tolist(),
+        "y": y_flat.tolist(),
+        "z": z_flat.tolist(),
+        "values": [round(float(v), 4) for v in v_flat],
     }
 
 
 def _get_baseline_flow() -> Dict:
-    """Computes and caches baseline proxy flow curves once (thread-safe)."""
+    """Computes and caches built-in EX1 proxy flow curves once (thread-safe)."""
     global _baseline_flow_cache
     with _baseline_flow_lock:
         if _baseline_flow_cache is not None:
             return _baseline_flow_cache
-        if not generator_instance:
+        if not generator_instance or not generator_instance.base_model:
             return {"time_days": [], "FOPR": [], "FWCT": []}
 
         props = generator_instance.base_model["properties"]
         dimens = generator_instance.base_model["dimens"]
-        sim = ReservoirProxySimulator(dimens=dimens)
+        sim_p = generator_instance.deck_sim_params or {}
+        sim = ReservoirProxySimulator(
+            dimens=dimens,
+            dx=float(sim_p.get("dx", 50.0)),
+            dy=float(sim_p.get("dy", 50.0)),
+            dz=float(sim_p.get("dz", 5.0)),
+            initial_pressure=float(sim_p.get("initial_pressure", 250.0)),
+            oil_viscosity=float(sim_p.get("oil_viscosity", 2.0)),
+        )
         res = sim.simulate(props["PORO"], props["PERMX"], props["PERMY"], props["PERMZ"])
         _baseline_flow_cache = {
             "time_days": res["time_days"],
@@ -354,24 +603,24 @@ def _get_baseline_flow() -> Dict:
 
 @app.get("/api/flow-curves")
 def get_flow_curves(ensemble_id: str, model_id: str = "SYNTH_001"):
-    """Returns real production curves (FOPR, FWCT) for baseline, selected model, and ensemble."""
-    _validate_id(ensemble_id, "ensemble_id")
+    """Returns production curves (FOPR, FWCT) for the selected model and ensemble."""
     if model_id:
         _validate_id(model_id, "model_id")
 
-    base = _get_baseline_flow()
-    ens_dir = _safe_path(OUTPUT_DIR, ensemble_id)
-    if not ens_dir.is_dir():
-        raise HTTPException(status_code=404, detail="Ensemble not found")
+    ens_dir, manifest = _load_manifest(ensemble_id)
+    is_ex1_deck = manifest.get("mode") == "deck" and manifest.get("source_label") == "HEAD_OF_MODEL_1.DATA"
+    base = _get_baseline_flow() if is_ex1_deck else None
 
     csv_path = _safe_path(ens_dir, "summary_production_curves.csv")
     if not csv_path.is_file():
         return {
             "has_data": False,
-            "time_days": base["time_days"],
-            "base": {"FOPR": base["FOPR"], "FWCT": base["FWCT"]},
+            "time_days": base["time_days"] if base else [],
+            "base": {"FOPR": base["FOPR"], "FWCT": base["FWCT"]} if base else None,
             "selected": None,
-            "ensemble": {}
+            "ensemble": {},
+            "fluid": manifest.get("fluid", {}),
+            "well_pattern": manifest.get("well_pattern", ""),
         }
 
     grouped: Dict[str, List[tuple]] = {}
@@ -380,11 +629,13 @@ def get_flow_curves(ensemble_id: str, model_id: str = "SYNTH_001"):
             reader = csv.DictReader(f)
             for row in reader:
                 mid = str(row["model_id"])
-                grouped.setdefault(mid, []).append((
-                    float(row["time_days"]),
-                    round(float(row["fopr"]), 2),
-                    round(float(row["fwct"]), 4),
-                ))
+                grouped.setdefault(mid, []).append(
+                    (
+                        float(row["time_days"]),
+                        round(float(row["fopr"]), 2),
+                        round(float(row["fwct"]), 4),
+                    )
+                )
     except (ValueError, KeyError, OSError):
         raise HTTPException(status_code=422, detail="Invalid production curves artifact")
 
@@ -405,10 +656,13 @@ def get_flow_curves(ensemble_id: str, model_id: str = "SYNTH_001"):
     return {
         "has_data": selected is not None,
         "model_id": model_id,
-        "time_days": selected["time_days"] if selected else base["time_days"],
-        "base": {"FOPR": base["FOPR"], "FWCT": base["FWCT"]},
+        "time_days": selected["time_days"] if selected else (base["time_days"] if base else []),
+        "base": {"FOPR": base["FOPR"], "FWCT": base["FWCT"]} if base else None,
         "selected": selected,
-        "ensemble": ensemble_curves
+        "ensemble": ensemble_curves,
+        "fluid": manifest.get("fluid", {}),
+        "well_pattern": manifest.get("well_pattern", ""),
+        "mode": manifest.get("mode", "deck"),
     }
 
 
@@ -419,38 +673,37 @@ def favicon():
 
 @app.get("/api/ensembles")
 def list_ensembles():
-    """Lists generated ensembles in output/ directory without leaking host paths."""
+    """Lists generated ensembles ordered newest-first."""
+    if not OUTPUT_DIR.is_dir():
+        return []
+
     ensembles = []
-    if OUTPUT_DIR.is_dir():
-        for d in sorted(OUTPUT_DIR.iterdir(), reverse=True):
-            manifest = d / "manifest.json"
-            if d.is_dir() and manifest.is_file():
-                try:
-                    info = json.loads(manifest.read_text(encoding="utf-8"))
-                    ensembles.append({
+    for d in sorted(OUTPUT_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+        if d.is_dir() and d.name.startswith("ensemble_") and (d / "manifest.json").is_file():
+            try:
+                manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+                ensembles.append(
+                    {
                         "id": d.name,
-                        "created_at": info.get("created_at"),
-                        "n_models": info.get("n_models", len(info.get("models", []))),
-                        "parameters": info.get("parameters", {})
-                    })
-                except Exception:
-                    pass
+                        "ensemble_id": d.name,
+                        "created_at": manifest.get("created_at", ""),
+                        "n_models": manifest.get("n_models", 0),
+                        "dimens": manifest.get("dimens", [15, 15, 6]),
+                        "mode": manifest.get("mode", "deck"),
+                        "source_label": manifest.get("source_label", ""),
+                        "parameters": manifest.get("parameters", {}),
+                    }
+                )
+            except (json.JSONDecodeError, OSError):
+                continue
     return ensembles
 
 
 @app.get("/api/ensemble-details")
 def get_ensemble_details(ensemble_id: str):
-    """Returns details and models for a given ensemble (sanitizing any legacy server paths)."""
-    _validate_id(ensemble_id, "ensemble_id")
-    manifest_file = _safe_path(OUTPUT_DIR, ensemble_id, "manifest.json")
-    if not manifest_file.is_file():
-        raise HTTPException(status_code=404, detail="Ensemble not found")
-
-    try:
-        info = json.loads(manifest_file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        raise HTTPException(status_code=422, detail="Corrupted ensemble manifest")
-
+    """Returns details and models for a given ensemble (sanitizing legacy paths)."""
+    ens_dir, info = _load_manifest(ensemble_id)
+    info["ml_ready"] = (ens_dir / "dataset_ml_features_targets.npz").is_file()
     for m in info.get("models", []):
         mid = m.get("model_id", "")
         if mid:
@@ -461,25 +714,13 @@ def get_ensemble_details(ensemble_id: str):
 
 @app.get("/api/model-slice")
 def get_synthetic_model_slice(ensemble_id: str, model_id: str, property_name: str = "PORO", layer_k: int = 1):
-    """Returns 2D slice for synthetic model layer K."""
-    _validate_id(ensemble_id, "ensemble_id")
-    _validate_id(model_id, "model_id")
+    """Returns 2D slice for synthetic model layer K along with well markers."""
     prop = property_name.upper()
     if prop not in ALLOWED_PROPERTIES:
         raise HTTPException(status_code=400, detail="Unsupported property name")
 
-    inc_name = f"EX1_{prop}.inc"
-    inc_path = _safe_path(OUTPUT_DIR, ensemble_id, model_id, "LIBRARY_OF_MODULS", inc_name)
-    if not inc_path.is_file():
-        raise HTTPException(status_code=404, detail="Include file not found")
-
-    dimens = generator_instance.base_model["dimens"] if generator_instance else (15, 15, 6)
-    nx, ny, nz = dimens
-    try:
-        _, arr = DeckParser.parse_include_array(inc_path, expected_size=nx * ny * nz)
-        arr_3d = arr.reshape((nz, ny, nx))
-    except (ValueError, OSError):
-        raise HTTPException(status_code=422, detail="Invalid or corrupted include file")
+    ens_dir, manifest = _load_manifest(ensemble_id)
+    arr_3d, (nx, ny, nz) = _load_model_property(ens_dir, model_id, manifest, prop)
 
     k_idx = int(np.clip(layer_k - 1, 0, nz - 1))
     slice_2d = arr_3d[k_idx, :, :]
@@ -487,102 +728,127 @@ def get_synthetic_model_slice(ensemble_id: str, model_id: str, property_name: st
     return {
         "ensemble_id": ensemble_id,
         "model_id": model_id,
+        "mode": manifest.get("mode", "deck"),
         "property": prop,
         "layer_k": k_idx + 1,
-        "nz": nz, "ny": ny, "nx": nx,
+        "nz": nz,
+        "ny": ny,
+        "nx": nx,
+        "cell_size_m": manifest.get("cell_size_m", {"dx": 50.0, "dy": 50.0, "dz": 5.0}),
+        "wells": manifest.get("wells", []),
         "min": float(np.min(arr_3d)),
         "max": float(np.max(arr_3d)),
-        "data": slice_2d.tolist()
+        "data": slice_2d.tolist(),
     }
 
 
 @app.get("/api/qc-diagnostic")
 def get_qc_diagnostic(ensemble_id: Optional[str] = None, model_id: Optional[str] = None):
     """
-    Returns comparative QC data: variograms along X and Z, cross-plot points, and QC metrics.
+    Returns comparative QC data: variograms along X, Y, Z, cross-plot points, and QC metrics.
+    Supports both multi-layer (Nz > 1) and single-layer (Nz == 1) ensembles.
     """
-    if not generator_instance:
-        raise HTTPException(status_code=503, detail="Base model not loaded")
+    if not ensemble_id or not model_id:
+        if not generator_instance or not generator_instance.base_model:
+            raise HTTPException(status_code=503, detail="Base model not loaded")
+        base_p = generator_instance.base_model["properties"]["PORO"]
+        base_k = generator_instance.base_model["properties"]["PERMX"]
+        lags_z, g_z_base = GeostatisticalEngine.compute_experimental_variogram(base_p, "z")
+        lags_x, g_x_base = GeostatisticalEngine.compute_experimental_variogram(base_p, "x")
+        lags_y, g_y_base = GeostatisticalEngine.compute_experimental_variogram(base_p, "y")
+        return {
+            "single_layer": base_p.shape[0] <= 1,
+            "dimens": list(generator_instance.base_model["dimens"]),
+            "lags_z": lags_z.tolist(),
+            "lags_x": lags_x.tolist(),
+            "lags_y": lags_y.tolist(),
+            "variogram_z_base": [round(float(v), 5) for v in g_z_base],
+            "variogram_x_base": [round(float(v), 5) for v in g_x_base],
+            "variogram_y_base": [round(float(v), 5) for v in g_y_base],
+            "variogram_z_synth": [],
+            "variogram_x_synth": [],
+            "variogram_y_synth": [],
+            "base_scatter": {
+                "poro": [round(float(v), 4) for v in base_p.flatten()[::4]],
+                "permx": [round(float(v), 2) for v in base_k.flatten()[::4]],
+            },
+            "synth_scatter": None,
+            "summary_metrics": None,
+        }
 
-    base_p = generator_instance.base_model["properties"]["PORO"]
-    base_k = generator_instance.base_model["properties"]["PERMX"]
+    ens_dir, manifest = _load_manifest(ensemble_id)
+    synth_p, (nx, ny, nz) = _load_model_property(ens_dir, model_id, manifest, "PORO")
+    synth_k, _ = _load_model_property(ens_dir, model_id, manifest, "PERMX")
+    try:
+        synth_kz, _ = _load_model_property(ens_dir, model_id, manifest, "PERMZ")
+    except HTTPException:
+        synth_kz = None
 
-    lags_z, g_z_base = GeostatisticalEngine.compute_experimental_variogram(base_p, "z")
-    lags_x, g_x_base = GeostatisticalEngine.compute_experimental_variogram(base_p, "x")
+    lags_z, g_z_synth = GeostatisticalEngine.compute_experimental_variogram(synth_p, "z")
+    lags_x, g_x_synth = GeostatisticalEngine.compute_experimental_variogram(synth_p, "x")
+    lags_y, g_y_synth = GeostatisticalEngine.compute_experimental_variogram(synth_p, "y")
 
-    synth_p = None
-    synth_k = None
-    synth_kz = None
-    g_z_synth = []
-    g_x_synth = []
-    summary_metrics = None
+    is_ex1 = manifest.get("mode") == "deck" and manifest.get("source_label") == "HEAD_OF_MODEL_1.DATA"
+    base_props = generator_instance.base_model["properties"] if (is_ex1 and generator_instance and generator_instance.base_model) else None
 
-    if ensemble_id and model_id:
-        _validate_id(ensemble_id, "ensemble_id")
-        _validate_id(model_id, "model_id")
-        lib = _safe_path(OUTPUT_DIR, ensemble_id, model_id, "LIBRARY_OF_MODULS")
-        dimens = generator_instance.base_model["dimens"]
-        nx, ny, nz = dimens
+    props_to_check = {"PORO": synth_p, "PERMX": synth_k}
+    if synth_kz is not None:
+        props_to_check["PERMZ"] = synth_kz
+    qc_res = ReservoirValidator.validate_property_set(props_to_check, base_props)
+    m = qc_res.get("metrics", {})
+    v = m.get("variogram", {})
 
-        try:
-            poro_file = _safe_path(lib, "EX1_PORO.inc")
-            if poro_file.is_file():
-                _, arr_p = DeckParser.parse_include_array(poro_file, expected_size=nx * ny * nz)
-                synth_p = arr_p.reshape((nz, ny, nx))
-                _, g_z_synth = GeostatisticalEngine.compute_experimental_variogram(synth_p, "z")
-                _, g_x_synth = GeostatisticalEngine.compute_experimental_variogram(synth_p, "x")
-
-            permx_file = _safe_path(lib, "EX1_PERMX.inc")
-            if permx_file.is_file():
-                _, arr_k = DeckParser.parse_include_array(permx_file, expected_size=nx * ny * nz)
-                synth_k = arr_k.reshape((nz, ny, nx))
-
-            permz_file = _safe_path(lib, "EX1_PERMZ.inc")
-            if permz_file.is_file():
-                _, arr_kz = DeckParser.parse_include_array(permz_file, expected_size=nx * ny * nz)
-                synth_kz = arr_kz.reshape((nz, ny, nx))
-        except (ValueError, OSError):
-            raise HTTPException(status_code=422, detail="Invalid or corrupted model files for QC")
-
-        if synth_p is not None and synth_k is not None:
-            props_to_check = {"PORO": synth_p, "PERMX": synth_k}
-            if synth_kz is not None:
-                props_to_check["PERMZ"] = synth_kz
-            qc_res = ReservoirValidator.validate_property_set(props_to_check, generator_instance.base_model["properties"])
-            m = qc_res.get("metrics", {})
-            v = m.get("variogram", {})
-            summary_metrics = {
-                "score": qc_res.get("score", 100),
-                "status": qc_res.get("status", "PASS"),
-                "vertical_continuity": v.get("vertical_continuity", "PRESERVED"),
-                "z_lag1_ratio": v.get("z_lag1_ratio", 0.0),
-                "petro_corr_r": m.get("petro_corr_r", 0.0),
-                "anisotropy_kz_kx": m.get("anisotropy_kz_kx", 0.0)
-            }
-
-    sample_stride = 4
-    base_scatter = {
-        "poro": [round(float(v), 4) for v in base_p.flatten()[::sample_stride]],
-        "permx": [round(float(v), 2) for v in base_k.flatten()[::sample_stride]]
+    summary_metrics = {
+        "score": qc_res.get("score", 100),
+        "status": qc_res.get("status", "PASS"),
+        "single_layer": nz <= 1,
+        "vertical_continuity": v.get("vertical_continuity", "SINGLE_LAYER" if nz <= 1 else "PRESERVED"),
+        "z_lag1_ratio": v.get("z_lag1_ratio"),
+        "x_lag1_ratio": v.get("x_lag1_ratio"),
+        "y_lag1_ratio": v.get("y_lag1_ratio"),
+        "petro_corr_r": m.get("petro_corr_r", 0.0),
+        "anisotropy_kz_kx": m.get("anisotropy_kz_kx", 0.0),
+        "poro_mean": round(float(np.mean(synth_p)), 4),
+        "permx_mean": round(float(np.mean(synth_k)), 1),
     }
 
-    synth_scatter = None
-    if synth_p is not None and synth_k is not None:
-        synth_scatter = {
-            "poro": [round(float(v), 4) for v in synth_p.flatten()[::sample_stride]],
-            "permx": [round(float(v), 2) for v in synth_k.flatten()[::sample_stride]]
+    sample_stride = max(1, (nx * ny * nz) // 350)
+    synth_scatter = {
+        "poro": [round(float(val), 4) for val in synth_p.flatten()[::sample_stride]],
+        "permx": [round(float(val), 2) for val in synth_k.flatten()[::sample_stride]],
+    }
+
+    g_z_base = np.array([])
+    g_x_base = np.array([])
+    g_y_base = np.array([])
+    base_scatter = None
+    if is_ex1 and base_props is not None:
+        base_p = base_props["PORO"]
+        base_k = base_props["PERMX"]
+        _, g_z_base = GeostatisticalEngine.compute_experimental_variogram(base_p, "z")
+        _, g_x_base = GeostatisticalEngine.compute_experimental_variogram(base_p, "x")
+        _, g_y_base = GeostatisticalEngine.compute_experimental_variogram(base_p, "y")
+        base_scatter = {
+            "poro": [round(float(val), 4) for val in base_p.flatten()[::4]],
+            "permx": [round(float(val), 2) for val in base_k.flatten()[::4]],
         }
 
     return {
+        "single_layer": nz <= 1,
+        "mode": manifest.get("mode", "deck"),
+        "dimens": [nx, ny, nz],
         "lags_z": lags_z.tolist(),
         "lags_x": lags_x.tolist(),
-        "variogram_z_base": [round(float(v), 5) for v in g_z_base],
-        "variogram_x_base": [round(float(v), 5) for v in g_x_base],
-        "variogram_z_synth": [round(float(v), 5) for v in g_z_synth] if len(g_z_synth) else [],
-        "variogram_x_synth": [round(float(v), 5) for v in g_x_synth] if len(g_x_synth) else [],
+        "lags_y": lags_y.tolist(),
+        "variogram_z_base": [round(float(val), 5) for val in g_z_base],
+        "variogram_x_base": [round(float(val), 5) for val in g_x_base],
+        "variogram_y_base": [round(float(val), 5) for val in g_y_base],
+        "variogram_z_synth": [round(float(val), 5) for val in g_z_synth] if len(g_z_synth) else [],
+        "variogram_x_synth": [round(float(val), 5) for val in g_x_synth] if len(g_x_synth) else [],
+        "variogram_y_synth": [round(float(val), 5) for val in g_y_synth] if len(g_y_synth) else [],
         "base_scatter": base_scatter,
         "synth_scatter": synth_scatter,
-        "summary_metrics": summary_metrics
+        "summary_metrics": summary_metrics,
     }
 
 
@@ -603,54 +869,53 @@ def list_model_files(ensemble_id: str, model_id: str):
     files = []
     data_file = _safe_path(model_dir, f"{model_id}.DATA")
     if data_file.is_file():
-        files.append({
-            "name": data_file.name,
-            "rel_path": data_file.name,
-            "type": "data",
-            "size_bytes": data_file.stat().st_size
-        })
+        files.append(
+            {
+                "name": data_file.name,
+                "rel_path": data_file.name,
+                "type": "data",
+                "size_bytes": data_file.stat().st_size,
+            }
+        )
 
-    lib_dir = _safe_path(model_dir, "LIBRARY_OF_MODULS")
-    if lib_dir.is_dir():
-        for f in sorted(lib_dir.iterdir()):
-            if f.is_file() and f.suffix.lower() in ALLOWED_TEXT_EXTS:
-                ext = f.suffix.lower().replace(".", "")
-                files.append({
+    for f in sorted(model_dir.rglob("*")):
+        if not f.is_file() or f.is_symlink():
+            continue
+        if f.resolve() == data_file.resolve():
+            continue
+        if f.suffix.lower() in ALLOWED_TEXT_EXTS:
+            rel = f.relative_to(model_dir).as_posix()
+            files.append(
+                {
                     "name": f.name,
-                    "rel_path": f"LIBRARY_OF_MODULS/{f.name}",
-                    "type": ext,
-                    "size_bytes": f.stat().st_size
-                })
+                    "rel_path": rel,
+                    "type": f.suffix.lower().replace(".", ""),
+                    "size_bytes": f.stat().st_size,
+                }
+            )
 
-    csv_file = _safe_path(ens_dir, "summary_production_curves.csv")
-    if csv_file.is_file():
-        files.append({
-            "name": csv_file.name,
-            "rel_path": csv_file.name,
-            "type": "csv",
-            "size_bytes": csv_file.stat().st_size
-        })
-
-    man_file = _safe_path(ens_dir, "manifest.json")
-    if man_file.is_file():
-        files.append({
-            "name": man_file.name,
-            "rel_path": man_file.name,
-            "type": "json",
-            "size_bytes": man_file.stat().st_size
-        })
+    for ens_artifact, ftype in (("summary_production_curves.csv", "csv"), ("manifest.json", "json")):
+        art_file = _safe_path(ens_dir, ens_artifact)
+        if art_file.is_file():
+            files.append(
+                {
+                    "name": art_file.name,
+                    "rel_path": art_file.name,
+                    "type": ftype,
+                    "size_bytes": art_file.stat().st_size,
+                }
+            )
 
     return files
 
 
 @app.get("/api/file-content")
 def get_file_content(ensemble_id: str, model_id: str, rel_path: str):
-    """Returns raw text content of a generated text file (.DATA, .INC, .SCH, .CSV, .JSON)."""
+    """Returns text content (first 150 lines) of a generated .DATA, .INC, .SCH, .CSV, or .JSON file."""
     _validate_id(ensemble_id, "ensemble_id")
     _validate_id(model_id, "model_id")
     ens_dir = _safe_path(OUTPUT_DIR, ensemble_id)
     model_dir = _safe_path(ens_dir, model_id)
-
     target_file = _safe_path(model_dir, rel_path)
     if not target_file.is_file():
         target_file = _safe_path(ens_dir, rel_path)
@@ -659,39 +924,41 @@ def get_file_content(ensemble_id: str, model_id: str, rel_path: str):
 
     if target_file.suffix.lower() not in ALLOWED_TEXT_EXTS:
         raise HTTPException(status_code=403, detail="File type not permitted for preview")
-    size_bytes = target_file.stat().st_size
-    if size_bytes > MAX_PREVIEW_BYTES:
-        raise HTTPException(status_code=413, detail="File too large to preview")
+    if target_file.stat().st_size > MAX_PREVIEW_BYTES:
+        raise HTTPException(status_code=413, detail="File too large for inline preview")
 
-    text = target_file.read_text(encoding="utf-8", errors="ignore")
-    lines = text.splitlines()
+    lines = []
+    truncated = False
+    with target_file.open("r", encoding="utf-8", errors="ignore") as f:
+        for i, line in enumerate(f):
+            if i >= 150:
+                truncated = True
+                break
+            lines.append(line.rstrip("\r\n"))
 
     return {
         "filename": target_file.name,
-        "rel_path": rel_path,
-        "line_count": len(lines),
-        "size_bytes": size_bytes,
-        "content": text
+        "size_bytes": target_file.stat().st_size,
+        "truncated": truncated,
+        "content": "\n".join(lines),
     }
 
 
 @app.get("/api/export-zip")
 def export_ensemble_zip(ensemble_id: str, model_id: Optional[str] = None):
-    """Streams a .ZIP archive with generated Eclipse deck & summary files without doubling RAM."""
+    """Streams a ZIP archive of a single model or the entire ensemble (bounded memory spool)."""
     _validate_id(ensemble_id, "ensemble_id")
-    if model_id is not None:
-        _validate_id(model_id, "model_id")
-
     ens_dir = _safe_path(OUTPUT_DIR, ensemble_id)
-    if not ens_dir.is_dir():
-        raise HTTPException(status_code=404, detail="Ensemble not found")
+    if model_id:
+        _validate_id(model_id, "model_id")
+        target_path = _safe_path(ens_dir, model_id)
+        archive_name = f"{re.sub(r'[^A-Za-z0-9_.-]', '_', ensemble_id)}_{re.sub(r'[^A-Za-z0-9_.-]', '_', model_id)}.zip"
+    else:
+        target_path = ens_dir
+        archive_name = f"{re.sub(r'[^A-Za-z0-9_.-]', '_', ensemble_id)}_all_models.zip"
 
-    target_path = _safe_path(ens_dir, model_id) if model_id else ens_dir
     if not target_path.is_dir():
         raise HTTPException(status_code=404, detail="Target model or ensemble directory not found")
-
-    safe_stem = re.sub(r"[^A-Za-z0-9_.-]", "_", target_path.name)
-    archive_name = f"{safe_stem}.zip"
 
     spool = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
     allowed_zip_exts = ALLOWED_TEXT_EXTS | {".npz"}
@@ -713,7 +980,7 @@ def export_ensemble_zip(ensemble_id: str, model_id: Optional[str] = None):
     return StreamingResponse(
         _stream_and_close(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{archive_name}"'}
+        headers={"Content-Disposition": f'attachment; filename="{archive_name}"'},
     )
 
 
@@ -733,18 +1000,31 @@ def download_single_file(ensemble_id: str, model_id: str, rel_path: str):
     if target_file.suffix.lower() not in ALLOWED_TEXT_EXTS:
         raise HTTPException(status_code=403, detail="File type not permitted for download")
 
-    return FileResponse(
-        path=str(target_file),
-        filename=target_file.name,
-        media_type="text/plain"
-    )
+    return FileResponse(path=str(target_file), filename=target_file.name, media_type="text/plain")
 
 
 # ==========================================
 # Generation Task
 # ==========================================
 
-def _run_batch_task(req: GenerateRequest, ensemble_id: str):
+def _resolve_upload_deck(upload_id: str) -> Tuple[Path, str]:
+    _validate_id(upload_id, "upload_id")
+    up_dir = _safe_path(UPLOADS_DIR, upload_id)
+    meta_file = _safe_path(up_dir, "upload_meta.json")
+    if not meta_file.is_file():
+        raise HTTPException(status_code=404, detail="Загруженная модель не найдена или устарела")
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        raise HTTPException(status_code=422, detail="Повреждённые метаданные загруженной модели")
+    master_rel = meta.get("master_rel_path", "")
+    master_path = _safe_path(up_dir, master_rel)
+    if not master_path.is_file():
+        raise HTTPException(status_code=404, detail="Файл .DATA загруженной модели не найден")
+    return master_path, meta.get("filename", upload_id)
+
+
+def _run_batch_task(req: GenerateRequest, ensemble_id: str, custom_base_path: Optional[Path], source_label: str):
     def progress(step, total, msg):
         with _generation_lock:
             generation_status["current_step"] = step
@@ -753,7 +1033,11 @@ def _run_batch_task(req: GenerateRequest, ensemble_id: str):
 
     target_dir = OUTPUT_DIR / ensemble_id
     try:
-        res = generator_instance.generate_ensemble(
+        active_gen = generator_instance
+        if req.mode == "deck" and custom_base_path is not None:
+            active_gen = SyntheticDataGenerator(base_model_path=custom_base_path)
+
+        res = active_gen.generate_ensemble(
             n_models=req.n_models,
             rx=req.rx,
             ry=req.ry,
@@ -766,7 +1050,19 @@ def _run_batch_task(req: GenerateRequest, ensemble_id: str):
             sim_engine=req.sim_engine,
             base_seed=req.base_seed,
             output_dir=target_dir,
-            progress_callback=progress
+            progress_callback=progress,
+            mode=req.mode,
+            domain_x_m=req.domain_x_m,
+            domain_y_m=req.domain_y_m,
+            domain_z_m=req.domain_z_m,
+            dxy_m=req.dxy_m,
+            dz_mode=req.dz_mode,
+            oil_viscosity=req.oil_viscosity,
+            oil_density=req.oil_density,
+            initial_pressure=req.initial_pressure,
+            well_pattern=req.well_pattern,
+            collector_preset=req.collector_preset,
+            source_model_label=source_label,
         )
         _cleanup_old_ensembles(max_keep=MAX_KEPT_ENSEMBLES)
         safe_result = {
@@ -783,7 +1079,7 @@ def _run_batch_task(req: GenerateRequest, ensemble_id: str):
         shutil.rmtree(target_dir, ignore_errors=True)
         with _generation_lock:
             generation_status["last_result"] = None
-            generation_status["message"] = "Error: Internal generation failure"
+            generation_status["message"] = f"Error: {exc}"
     finally:
         with _generation_lock:
             generation_status["is_running"] = False
@@ -791,29 +1087,53 @@ def _run_batch_task(req: GenerateRequest, ensemble_id: str):
 
 @app.post("/api/generate")
 def start_generation(req: GenerateRequest, background_tasks: BackgroundTasks, request: Request):
-    """Triggers batch generation of synthetic models with rate-limit and concurrency lock."""
+    """Triggers batch generation of synthetic models with grid guard, rate-limit, and concurrency lock."""
     if generator_instance is None:
         raise HTTPException(status_code=503, detail="Baseline model not initialized")
+
+    custom_base_path: Optional[Path] = None
+    source_label = "Учебный конструктор"
+
+    if req.mode == "builder":
+        try:
+            grid = compute_builder_grid(req.domain_x_m, req.domain_y_m, req.domain_z_m, req.dxy_m, req.dz_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if int(grid["total_cells"]) > MAX_WEB_CELLS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Сетка {grid['nx']}×{grid['ny']}×{grid['nz']} ({grid['total_cells']} ячеек) "
+                    f"превышает веб-лимит {MAX_WEB_CELLS}. Увеличьте шаг ячеек или уменьшите толщину пласта."
+                ),
+            )
+    else:
+        if req.deck_source == "upload":
+            if not req.upload_id:
+                raise HTTPException(status_code=400, detail="Не выбран загруженный ZIP-архив исходной модели")
+            custom_base_path, source_label = _resolve_upload_deck(req.upload_id)
+        else:
+            source_label = "HEAD_OF_MODEL_1.DATA"
 
     client_ip = request.client.host if request.client else "unknown"
     now = time.monotonic()
     with _rate_limit_lock:
         last_ts = _rate_limit_last.get(client_ip, 0.0)
         if (now - last_ts) < GENERATE_COOLDOWN_SEC:
-            raise HTTPException(status_code=429, detail="Rate limit exceeded. Please wait a few seconds.")
+            raise HTTPException(status_code=429, detail="Слишком частый запуск. Подождите пару секунд.")
         _rate_limit_last[client_ip] = now
 
     ensemble_id = f"ensemble_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     with _generation_lock:
         if generation_status["is_running"]:
-            raise HTTPException(status_code=409, detail="A generation task is already in progress.")
+            raise HTTPException(status_code=409, detail="Генерация уже выполняется.")
         generation_status["is_running"] = True
         generation_status["current_step"] = 0
         generation_status["total_steps"] = req.n_models
-        generation_status["message"] = "Starting generation..."
+        generation_status["message"] = "Запуск генерации..."
 
     try:
-        background_tasks.add_task(_run_batch_task, req, ensemble_id)
+        background_tasks.add_task(_run_batch_task, req, ensemble_id, custom_base_path, source_label)
     except Exception:
         with _generation_lock:
             generation_status["is_running"] = False

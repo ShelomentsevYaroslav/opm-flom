@@ -153,3 +153,35 @@ html.dark select option {
   color: #f4f4f5;
 }
 
+/* SynthFlowGen Landing Screen & Modals */
+.landing-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(24, 24, 27, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(24, 24, 27, 0.045) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+html.dark .landing-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+}
+
+.mode-pill-btn {
+  color: var(--text-secondary);
+  transition: all 0.16s ease;
+}
+
+.mode-pill-btn.active {
+  background-color: var(--surface-panel);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  border: 1px solid var(--border);
+}
+
+html.dark .mode-pill-btn.active {
+  background-color: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+
