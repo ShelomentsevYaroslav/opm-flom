@@ -50,7 +50,7 @@
         <div class="lg:col-span-6 flex flex-col gap-5">
           <div class="inline-flex items-center gap-2 self-start px-2.5 py-1 rounded-full border text-[11px] font-medium" style="background: var(--badge-bg); border-color: var(--badge-border); color: var(--text-secondary);">
             <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
-            Учебное гидродинамическое моделирование и геостатистика
+            Прямое гидродинамическое моделирование с учетом геостатистики
           </div>
 
           <div class="flex flex-col gap-2">
@@ -63,9 +63,7 @@
           </div>
 
           <p class="text-sm leading-relaxed max-w-xl" style="color: var(--text-secondary);">
-            Интерактивная среда для создания учебных трёхмерных и однопластовых моделей нефтяных пластов,
-            генерации ансамблей с заданными радиусами корреляции, расчёта фильтрации и экспорта готовых
-            входных файлов в формате Eclipse (<span class="font-mono text-xs">.DATA / .INC / .SCH</span>).
+            Интерактивная среда для создания ансамблей учебных трёхмерных моделей нефтяных пластов в формате Eclipse
           </p>
 
           <div class="flex flex-wrap items-center gap-3 pt-1">
@@ -80,9 +78,9 @@
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
             <div class="p-3 rounded-md border" style="background: var(--surface-panel); border-color: var(--border);">
-              <div class="text-xs font-semibold" style="color: var(--text-primary);">1. Учебный конструктор</div>
+              <div class="text-xs font-semibold" style="color: var(--text-primary);">1. Конструктор учебных моделей</div>
               <p class="text-[11px] mt-1" style="color: var(--text-muted);">
-                Дискретный выбор размеров пласта в метрах, шага сетки по X/Y и Z (в см), свойств нефти и систем разработки.
+                Выбор размеров пласта, шага сетки, свойств коллектора и флюида, системы разработки.
               </p>
             </div>
             <div class="p-3 rounded-md border" style="background: var(--surface-panel); border-color: var(--border);">
@@ -112,7 +110,7 @@
             <div class="px-4 py-2.5 border-b flex items-center justify-between text-xs" style="background: var(--surface); border-color: var(--border);">
               <div class="flex items-center gap-2">
                 <span class="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></span>
-                <span class="font-medium" style="color: var(--text-primary);">Динамическая учебная ГДМ</span>
+                <span class="font-medium" style="color: var(--text-primary);">Учебная гидродинамическая модель</span>
               </div>
               <span id="landing-anim-label" class="font-mono text-[11px]" style="color: var(--text-muted);">Реализация #1 · Пористость (PORO)</span>
             </div>
@@ -244,11 +242,12 @@
           <div class="text-[11px] font-semibold pt-1" style="color: var(--text-primary);">Свойства пласта, нефти и скважин</div>
 
           <div>
-            <label for="preset-selector" class="block text-[11px] mb-1" style="color: var(--text-secondary);">Тип коллектора</label>
+            <label for="preset-selector" class="block text-[11px] mb-1" style="color: var(--text-secondary);">Условия осадконакопления</label>
             <select id="preset-selector" class="w-full rounded px-2.5 py-1.5 text-xs border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
-              <option value="sandstone" selected>Песчаник (хорошая проницаемость)</option>
-              <option value="carbonate">Карбонат (умеренная)</option>
-              <option value="shaly">Глинистый коллектор (низкая)</option>
+              <option value="balanced" selected>Сбалансированный (умеренная неоднородность)</option>
+              <option value="layered">Слоистый (вытянутый по латерали)</option>
+              <option value="channel">Русловый (высокопроницаемые каналы)</option>
+              <option value="uniform">Равномерный пласт (слабая изменчивость)</option>
             </select>
           </div>
 
@@ -648,6 +647,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=9"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>

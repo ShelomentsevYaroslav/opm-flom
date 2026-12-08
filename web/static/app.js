@@ -500,18 +500,31 @@ function bindEvents() {
 
   document.getElementById('preset-selector').addEventListener('change', (e) => {
     const val = e.target.value;
-    if (val === 'carbonate') {
+    if (val === 'layered') {
+      document.getElementById('input-rx').value = 6.5;
+      document.getElementById('input-rz').value = 1.5;
+      document.getElementById('input-perturb').value = 25;
+      document.getElementById('input-aniso').value = 0.08;
+    } else if (val === 'channel') {
+      document.getElementById('input-rx').value = 7.0;
+      document.getElementById('input-rz').value = 2.0;
       document.getElementById('input-perturb').value = 35;
-      document.getElementById('input-aniso').value = 0.15;
-    } else if (val === 'sandstone') {
+      document.getElementById('input-aniso').value = 0.20;
+    } else if (val === 'uniform') {
+      document.getElementById('input-rx').value = 5.0;
+      document.getElementById('input-rz').value = 3.0;
+      document.getElementById('input-perturb').value = 15;
+      document.getElementById('input-aniso').value = 0.35;
+    } else {
+      document.getElementById('input-rx').value = 4.0;
+      document.getElementById('input-rz').value = 2.5;
       document.getElementById('input-perturb').value = 25;
       document.getElementById('input-aniso').value = 0.25;
-    } else {
-      document.getElementById('input-perturb').value = 20;
-      document.getElementById('input-aniso').value = 0.08;
     }
+    document.getElementById('val-rx').textContent = `${parseFloat(document.getElementById('input-rx').value).toFixed(1)} яч.`;
     document.getElementById('val-perturb').textContent = `${document.getElementById('input-perturb').value}%`;
     document.getElementById('val-aniso').textContent = parseFloat(document.getElementById('input-aniso').value).toFixed(2);
+    updateGridCalculation();
   });
 
   document.querySelectorAll('.tab-btn').forEach((btn) => {

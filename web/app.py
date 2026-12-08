@@ -212,7 +212,7 @@ def _ensure_initial_ensemble() -> None:
                 oil_density=840.0,
                 initial_pressure=250.0,
                 well_pattern="five_spot",
-                collector_preset="sandstone",
+                collector_preset="balanced",
                 n_models=3,
                 rx=4.0,
                 ry=4.0,
@@ -339,7 +339,7 @@ class GenerateRequest(BaseModel):
     oil_density: float = Field(default=840.0, ge=600.0, le=980.0)
     initial_pressure: float = Field(default=250.0, ge=30.0, le=700.0)
     well_pattern: Literal["five_spot", "inverted_five_spot", "line_drive", "peripheral"] = "five_spot"
-    collector_preset: Literal["sandstone", "carbonate", "shaly"] = "sandstone"
+    collector_preset: Literal["balanced", "layered", "channel", "uniform"] = "balanced"
     # Submodule 2: Ready Eclipse deck
     deck_source: Literal["ex1", "upload"] = "ex1"
     upload_id: Optional[str] = None

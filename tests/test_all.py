@@ -194,7 +194,7 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
                 oil_density=860.0,
                 initial_pressure=220.0,
                 well_pattern="line_drive",
-                collector_preset="carbonate",
+                collector_preset="channel",
                 n_models=2,
                 output_dir=tmp_builder,
                 run_simulation=True,

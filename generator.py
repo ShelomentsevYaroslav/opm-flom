@@ -31,9 +31,10 @@ from engine.validator import ReservoirValidator
 
 
 COLLECTOR_BUILDER_DEFAULTS: Dict[str, Dict[str, float]] = {
-    "carbonate": {"poro_mean": 0.14, "poro_std": 0.035, "perm_base_md": 65.0, "aniso_z": 0.15},
-    "sandstone": {"poro_mean": 0.22, "poro_std": 0.040, "perm_base_md": 240.0, "aniso_z": 0.25},
-    "shaly": {"poro_mean": 0.11, "poro_std": 0.030, "perm_base_md": 22.0, "aniso_z": 0.08},
+    "balanced": {"poro_mean": 0.22, "poro_std": 0.040, "perm_base_md": 240.0, "aniso_z": 0.25},
+    "layered": {"poro_mean": 0.20, "poro_std": 0.035, "perm_base_md": 160.0, "aniso_z": 0.08},
+    "channel": {"poro_mean": 0.24, "poro_std": 0.045, "perm_base_md": 380.0, "aniso_z": 0.20},
+    "uniform": {"poro_mean": 0.21, "poro_std": 0.025, "perm_base_md": 200.0, "aniso_z": 0.35},
 }
 
 
@@ -193,7 +194,7 @@ class SyntheticDataGenerator:
         oil_density: float = 840.0,
         initial_pressure: float = 250.0,
         well_pattern: str = "five_spot",
-        collector_preset: str = "sandstone",
+        collector_preset: str = "balanced",
         source_model_label: Optional[str] = None,
         max_cells: int = MAX_WEB_CELLS,
     ) -> Dict:
@@ -219,7 +220,7 @@ class SyntheticDataGenerator:
             dimens = (nx, ny, nz)
             dx, dy, dz = float(grid["dx"]), float(grid["dy"]), float(grid["dz"])
 
-            coll = COLLECTOR_BUILDER_DEFAULTS.get(collector_preset, COLLECTOR_BUILDER_DEFAULTS["sandstone"])
+            coll = COLLECTOR_BUILDER_DEFAULTS.get(collector_preset, COLLECTOR_BUILDER_DEFAULTS["balanced"])
             poro_mean = coll["poro_mean"]
             perm_base = coll["perm_base_md"]
             slope = 6.5
@@ -355,7 +356,7 @@ class SyntheticDataGenerator:
                     variogram_type=variogram_type,
                     seed=seed,
                 )
-                coll = COLLECTOR_BUILDER_DEFAULTS.get(collector_preset, COLLECTOR_BUILDER_DEFAULTS["sandstone"])
+                coll = COLLECTOR_BUILDER_DEFAULTS.get(collector_preset, COLLECTOR_BUILDER_DEFAULTS["balanced"])
                 amp = coll["poro_std"] * (0.55 + 1.4 * perturbation_fraction)
                 synth_poro = np.clip(base_poro + amp * grf, 0.02, 0.40)
             else:
