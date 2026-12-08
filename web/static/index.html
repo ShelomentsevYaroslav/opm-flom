@@ -11,7 +11,8 @@
       tailwind.config = { darkMode: 'class' };
     }
   </script>
-  <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="vendor/fonts/pt-serif.css">
+  <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body class="min-h-screen flex flex-col text-[13px] leading-relaxed antialiased" style="background: var(--background); color: var(--text-primary);">
 
@@ -99,7 +100,7 @@
             <div class="p-3 rounded-md border" style="background: var(--surface-panel); border-color: var(--border);">
               <div class="text-xs font-semibold" style="color: var(--text-primary);">4. Расчёт добычи и экспорт</div>
               <p class="text-[11px] mt-1" style="color: var(--text-muted);">
-                Прокси-симулятор IMPES и поддержка OPM Flow, выгрузка отдельной модели или всего ансамбля в ZIP.
+                Встроенный 3D прокси-симулятор IMPES, выгрузка отдельной модели или всего ансамбля в ZIP.
               </p>
             </div>
           </div>
@@ -362,7 +363,6 @@
           <label for="input-sim-engine" class="text-[11px] font-semibold" style="color: var(--text-primary);">Модель расчета гидродинамики</label>
           <select id="input-sim-engine" class="w-full rounded px-2.5 py-1.5 text-xs border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
             <option value="proxy" selected>Встроенный симулятор IMPES (3D)</option>
-            <option value="opm">OPM Flow (внешний движок)</option>
           </select>
         </div>
 
@@ -648,6 +648,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=7"></script>
+  <script src="app.js?v=8"></script>
 </body>
 </html>
