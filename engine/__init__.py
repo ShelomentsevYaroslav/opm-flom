@@ -1,4 +1,4 @@
 """
-OPM-Synth Studio: Synthetic Data Generator for Oil Fields.
+SynthFlowGen: Educational Hydrodynamic Reservoir Model & Ensemble Generator.
 """
-__version__ = "1.0.0"
+__version__ = "2.0.0"

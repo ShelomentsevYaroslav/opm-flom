@@ -1,6 +1,6 @@
 """
-ECLIPSE / OPM Flow Deck I/O Parser and Serializer.
-Handles .DATA master decks and .INC modular property files.
+Eclipse Reservoir Simulation Deck I/O Parser and Serializer.
+Handles .DATA master decks and .INC/.GRDECL modular property files.
 """
 
 from pathlib import Path
@@ -10,24 +10,30 @@ import numpy as np
 
 
 class DeckParser:
-    """Robust parser and writer for Eclipse/OPM reservoir simulation files."""
+    """Robust parser and writer for Eclipse reservoir simulation files."""
+
+    TARGET_PROPERTY_KEYWORDS = ("PORO", "PERMX", "PERMY", "PERMZ", "NTG")
 
     @staticmethod
     def strip_comments(text: str) -> str:
         """Removes Eclipse comments (-- ...) from lines."""
         lines = []
         for line in text.splitlines():
-            # Eclipse comments start with --
             if "--" in line:
                 line = line.split("--", 1)[0]
             lines.append(line)
         return "\n".join(lines)
 
     @classmethod
-    def parse_include_array(cls, filepath: Union[str, Path], expected_size: Optional[int] = None) -> Tuple[str, np.ndarray]:
+    def parse_include_array(
+        cls,
+        filepath: Union[str, Path],
+        expected_size: Optional[int] = None,
+        max_values: Optional[int] = None,
+    ) -> Tuple[str, np.ndarray]:
         """
         Parses an Eclipse .INC property file (e.g., PORO, PERMX, NTG).
-        Handles repeat notation like '25*0.12' or '1*'.
+        Handles repeat notation like '25*0.12' or '1*' with strict memory guard.
         Returns (keyword, numpy_1d_array).
         """
         path = Path(filepath)
@@ -37,25 +43,23 @@ class DeckParser:
         raw_text = path.read_text(encoding="utf-8", errors="ignore")
         clean_text = cls.strip_comments(raw_text)
 
-        # Tokenize by whitespace
         tokens = clean_text.split()
         if not tokens:
             raise ValueError(f"Empty include file: {path}")
 
         keyword = tokens[0].upper()
+        cap = expected_size if expected_size is not None else (max_values or 250_000)
         values: List[float] = []
 
-        # Find array contents until slash '/'
         for token in tokens[1:]:
             if token == "/":
                 break
             if "/" in token:
-                # Handle token stuck to slash, e.g. 0.15/
                 part = token.replace("/", "")
                 if part:
-                    cls._append_token_values(part, values)
+                    cls._append_token_values(part, values, max_values=cap)
                 break
-            cls._append_token_values(token, values)
+            cls._append_token_values(token, values, max_values=cap)
 
         arr = np.array(values, dtype=np.float64)
         if expected_size is not None and arr.size != expected_size:
@@ -64,17 +68,53 @@ class DeckParser:
         return keyword, arr
 
     @classmethod
-    def _append_token_values(cls, token: str, values: List[float]) -> None:
-        """Helper to parse repeat tokens like 10*0.2 or single floats."""
+    def parse_named_array_from_text(
+        cls,
+        clean_text: str,
+        keyword: str,
+        expected_size: int,
+    ) -> Optional[np.ndarray]:
+        """Extracts a named 1D property array from an inline .DATA or multi-keyword .INC/.GRDECL text."""
+        pattern = re.compile(rf"(?im)^\s*{re.escape(keyword)}\b[^\n]*\n(.*?)/", re.DOTALL)
+        m = pattern.search(clean_text)
+        if not m:
+            return None
+        values: List[float] = []
+        for token in m.group(1).split():
+            if token == "/":
+                break
+            cls._append_token_values(token, values, max_values=expected_size)
+        if len(values) != expected_size:
+            return None
+        return np.array(values, dtype=np.float64)
+
+    @classmethod
+    def _append_token_values(
+        cls,
+        token: str,
+        values: List[float],
+        max_values: int = 250_000,
+    ) -> None:
+        """Helper to parse repeat tokens like 10*0.2 or single floats within a strict memory budget."""
         if "*" in token:
             parts = token.split("*", 1)
-            count = int(parts[0]) if parts[0] else 1
-            if count <= 0 or count > 1_000_000:
-                raise ValueError(f"Invalid repeat count in Eclipse array: {count}")
+            if not parts[0]:
+                raise ValueError(f"Malformed repeat token in Eclipse array: {token}")
+            try:
+                count = int(parts[0])
+            except ValueError as exc:
+                raise ValueError(f"Invalid repeat count in Eclipse array: {token}") from exc
+            if count <= 0 or count > 1_000_000 or (len(values) + count) > max_values:
+                raise ValueError(f"Invalid or oversized repeat count in Eclipse array: {count}")
             val_str = parts[1]
-            val = float(val_str) if val_str else 0.0
+            try:
+                val = float(val_str) if val_str else 0.0
+            except ValueError as exc:
+                raise ValueError(f"Invalid numeric value in repeat token: {token}") from exc
             values.extend([val] * count)
         else:
+            if len(values) + 1 > max_values:
+                raise ValueError(f"Array length exceeds maximum allowed size ({max_values})")
             try:
                 values.append(float(token))
             except ValueError:
@@ -82,61 +122,59 @@ class DeckParser:
 
     @classmethod
     def parse_master_deck(cls, filepath: Union[str, Path]) -> Dict:
-        """
-        Parses master .DATA file to extract DIMENS, TITLE, and INCLUDE files.
-        """
+        """Parses master .DATA file to extract DIMENS, TITLE, and INCLUDE files."""
         path = Path(filepath).resolve()
         if not path.is_file():
             raise FileNotFoundError(f"Master deck file not found: {path}")
 
         raw_text = path.read_text(encoding="utf-8", errors="ignore")
         clean_text = cls.strip_comments(raw_text)
-        tokens = clean_text.split()
 
         data_info = {
             "path": str(path),
             "dir": str(path.parent),
             "title": "UNTITLED",
-            "dimens": (1, 1, 1),
+            "dimens": None,
             "includes": [],
-            "keywords": []
         }
 
-        # Look for TITLE
         title_match = re.search(r"TITLE\s*\n\s*(.*?)(?=\n\s*[A-Z]|\n\s*DIMENS|\Z)", clean_text, re.DOTALL | re.IGNORECASE)
         if title_match:
             data_info["title"] = title_match.group(1).strip()
 
-        # Look for DIMENS
-        dim_match = re.search(r"DIMENS\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s*/", clean_text, re.IGNORECASE)
+        dim_match = re.search(r"\b(?:DIMENS|SPECGRID)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\b", clean_text, re.IGNORECASE)
         if dim_match:
             nx = int(dim_match.group(1))
             ny = int(dim_match.group(2))
             nz = int(dim_match.group(3))
             data_info["dimens"] = (nx, ny, nz)
 
-        # Look for INCLUDE statements
-        # Matches INCLUDE 'relative/path' / or INCLUDE "path"
-        include_matches = re.findall(r"INCLUDE\s*['\"]([^'\"]+)['\"]\s*/?", clean_text, re.IGNORECASE)
-        for inc in include_matches:
+        include_matches = re.findall(
+            r"INCLUDE\s*(?:['\"]([^'\"]+)['\"]|([^\s/]+))\s*/?",
+            clean_text,
+            re.IGNORECASE,
+        )
+        for q_path, u_path in include_matches:
+            inc = (q_path or u_path).strip()
+            if not inc:
+                continue
             resolved = cls.resolve_include_path(path.parent, inc)
-            data_info["includes"].append({
-                "raw_path": inc,
-                "resolved_path": str(resolved) if resolved else None,
-                "exists": resolved.is_file() if resolved else False
-            })
+            data_info["includes"].append(
+                {
+                    "raw_path": inc,
+                    "resolved_path": str(resolved) if resolved else None,
+                    "exists": resolved.is_file() if resolved else False,
+                }
+            )
 
         return data_info
 
     @classmethod
     def resolve_include_path(cls, base_dir: Union[str, Path], include_str: str) -> Optional[Path]:
-        """
-        Resolves include path handling Windows/Linux slashes and common typos
-        (e.g., SCHEDULE.SCH vs SCHEDULRE.SCH).
-        """
+        """Resolves include path handling slashes, casing, and EX1 SCHEDULE typo inside base_dir."""
         base = Path(base_dir).resolve()
         norm_inc = include_str.replace("\\", "/").strip()
-        if norm_inc.startswith("/") or "\x00" in norm_inc:
+        if not norm_inc or norm_inc.startswith("/") or "\x00" in norm_inc:
             raise ValueError("Invalid include path")
         candidate = (base / norm_inc).resolve()
         if not candidate.is_relative_to(base):
@@ -145,17 +183,15 @@ class DeckParser:
         if candidate.is_file():
             return candidate
 
-        # Case-insensitive / typo-tolerant search within base
         target_name = Path(norm_inc).name.lower()
-        subdirs = [base] + [d for d in base.iterdir() if d.is_dir()]
+        subdirs = [base] + [d for d in base.rglob("*") if d.is_dir() and d.resolve().is_relative_to(base)]
         for d in subdirs:
             for f in d.iterdir():
-                if not f.resolve().is_relative_to(base):
+                if not f.is_file() or f.is_symlink() or not f.resolve().is_relative_to(base):
                     continue
                 if f.name.lower() == target_name:
                     return f
-                # Handle SCHEDULE vs SCHEDULRE typo
-                if "schedul" in f.name.lower() and "schedul" in target_name:
+                if target_name == "schedule.sch" and f.name.lower() == "schedulre.sch":
                     return f
 
         return candidate
@@ -163,35 +199,57 @@ class DeckParser:
     @classmethod
     def load_reservoir_model(cls, master_data_path: Union[str, Path]) -> Dict:
         """
-        Loads the complete baseline model (dimensions and 3D property arrays).
-        Returns dictionary with grid dimensions and 3D arrays shaped (Nz, Ny, Nx).
+        Loads reservoir dimensions and 3D property arrays (PORO, PERMX, PERMY, PERMZ, NTG)
+        from INCLUDE files (including multi-keyword files) and inline .DATA sections.
         """
         meta = cls.parse_master_deck(master_data_path)
-        nx, ny, nz = meta["dimens"]
+        dimens = meta["dimens"]
+        if not dimens or len(dimens) != 3 or min(dimens) <= 0:
+            raise ValueError("Valid DIMENS / SPECGRID not found in master deck")
+        nx, ny, nz = dimens
         total_cells = nx * ny * nz
 
         model = {
             "meta": meta,
             "dimens": (nx, ny, nz),
-            "properties": {}
+            "properties": {},
         }
 
-        # Scan includes for standard properties: PORO, PERMX, PERMY, PERMZ, NTG
+        # 1. Scan INCLUDE files (single-keyword or multi-keyword)
         for inc_info in meta["includes"]:
             resolved = inc_info["resolved_path"]
             if not resolved or not Path(resolved).is_file():
                 continue
-            
-            p_name = Path(resolved).stem.upper()
             try:
                 kw, arr = cls.parse_include_array(resolved, expected_size=total_cells)
-                if arr.size == total_cells:
-                    # Reshape to (Nz, Ny, Nx) in Eclipse ordering
-                    arr_3d = arr.reshape((nz, ny, nx))
-                    model["properties"][kw] = arr_3d
-            except Exception as e:
-                # Non-grid includes like PVT, EQUIL, etc. can be skipped
+                if arr.size == total_cells and kw in cls.TARGET_PROPERTY_KEYWORDS:
+                    model["properties"][kw] = arr.reshape((nz, ny, nx))
+                    continue
+            except Exception:
                 pass
+
+            # Multi-keyword include fallback (.GRDECL / combined .INC)
+            try:
+                inc_clean = cls.strip_comments(Path(resolved).read_text(encoding="utf-8", errors="ignore"))
+                for kw in cls.TARGET_PROPERTY_KEYWORDS:
+                    if kw not in model["properties"]:
+                        arr = cls.parse_named_array_from_text(inc_clean, kw, expected_size=total_cells)
+                        if arr is not None:
+                            model["properties"][kw] = arr.reshape((nz, ny, nx))
+            except Exception:
+                pass
+
+        # 2. Inline fallback in master .DATA
+        if len(model["properties"]) < len(cls.TARGET_PROPERTY_KEYWORDS):
+            master_clean = cls.strip_comments(Path(master_data_path).read_text(encoding="utf-8", errors="ignore"))
+            for kw in cls.TARGET_PROPERTY_KEYWORDS:
+                if kw not in model["properties"]:
+                    try:
+                        arr = cls.parse_named_array_from_text(master_clean, kw, expected_size=total_cells)
+                        if arr is not None:
+                            model["properties"][kw] = arr.reshape((nz, ny, nx))
+                    except Exception:
+                        pass
 
         return model
 

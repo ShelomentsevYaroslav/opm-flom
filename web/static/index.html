@@ -12,7 +12,7 @@
     }
   </script>
   <link rel="stylesheet" href="vendor/fonts/pt-serif.css">
-  <link rel="stylesheet" href="style.css?v=8">
+  <link rel="stylesheet" href="style.css?v=9">
 </head>
 <body class="min-h-screen flex flex-col text-[13px] leading-relaxed antialiased" style="background: var(--background); color: var(--text-primary);">
 
@@ -20,7 +20,7 @@
   <!-- LANDING / TITLE SCREEN                                    -->
   <!-- ========================================================= -->
   <div id="landing-view" class="min-h-screen flex flex-col landing-grid-bg">
-    <header class="w-full px-6 py-4 flex items-center justify-between border-b" style="background: var(--surface-panel); border-color: var(--border);">
+    <header class="w-full px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2 border-b" style="background: var(--surface-panel); border-color: var(--border);">
       <div class="flex items-center gap-3">
         <div class="w-8 h-8 rounded-md flex items-center justify-center font-mono text-xs font-bold border" style="background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: var(--btn-primary-bg);">
           SFG
@@ -86,7 +86,7 @@
               </p>
             </div>
             <div class="p-3 rounded-md border" style="background: var(--surface-panel); border-color: var(--border);">
-              <div class="text-xs font-semibold" style="color: var(--text-primary);">2. Своя исходная модель</div>
+              <div class="text-xs font-semibold" style="color: var(--text-primary);">2. Готовая модель</div>
               <p class="text-[11px] mt-1" style="color: var(--text-muted);">
                 Поддержка встроенной модели EX1 и загрузки собственного ZIP-архива (.DATA + .INC) для генерации ансамблей.
               </p>
@@ -138,7 +138,7 @@
   <div id="workspace-view" class="hidden min-h-screen lg:h-screen flex flex-col lg:overflow-hidden">
 
     <!-- Header -->
-    <header class="h-12 shrink-0 border-b px-4 flex items-center justify-between gap-3" style="background: var(--surface-panel); border-color: var(--border);">
+    <header class="min-h-12 py-1.5 shrink-0 border-b px-4 flex flex-wrap items-center justify-between gap-2" style="background: var(--surface-panel); border-color: var(--border);">
       <div class="flex items-center gap-3 min-w-0">
         <button id="btn-back-landing" title="Вернуться на титульный экран" class="flex items-center gap-2.5 text-left hover:opacity-80 transition-opacity">
           <div class="w-6 h-6 rounded flex items-center justify-center font-mono text-[11px] font-bold border shrink-0" style="background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: var(--btn-primary-bg);">
@@ -259,7 +259,7 @@
             </div>
             <div>
               <label for="input-oil-density" class="block text-[10px] mb-1" style="color: var(--text-secondary);">Плотн., кг/м³</label>
-              <input id="input-oil-density" type="number" min="600" max="1050" step="10" value="840" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+              <input id="input-oil-density" type="number" min="600" max="980" step="10" value="840" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
             </div>
             <div>
               <label for="input-initial-pressure" class="block text-[10px] mb-1" style="color: var(--text-secondary);">P нач., бар</label>
@@ -352,9 +352,9 @@
           <div>
             <div class="flex justify-between text-[11px] mb-1">
               <label for="input-aniso" style="color: var(--text-secondary);">Анизотропия Kz/Kh</label>
-              <span class="font-mono font-medium" style="color: var(--text-primary);" id="val-aniso">0.20</span>
+              <span class="font-mono font-medium" style="color: var(--text-primary);" id="val-aniso">0.25</span>
             </div>
-            <input id="input-aniso" type="range" min="0.01" max="0.80" step="0.01" value="0.20" class="w-full">
+            <input id="input-aniso" type="range" min="0.01" max="0.80" step="0.01" value="0.25" class="w-full">
           </div>
         </div>
 
@@ -406,20 +406,20 @@
         <!-- Top Workspace Tabs & Contextual Selectors -->
         <div class="min-h-11 shrink-0 border-b px-4 py-1.5 flex flex-wrap items-center justify-between gap-2" style="background: var(--surface-panel); border-color: var(--border);">
           <!-- Tab Order: 3D Сетка -> 2D Срезы -> Контроль качества -> Добыча -> Текстовые файлы -->
-          <div class="flex items-center p-0.5 rounded border text-xs overflow-x-auto max-w-full" style="background: var(--tab-bg); border-color: var(--border);">
-            <button data-tab="tab-3d" class="tab-btn segmented-tab active px-3 py-1 font-medium whitespace-nowrap">
+          <div role="tablist" aria-label="Разделы рабочей области" class="flex items-center p-0.5 rounded border text-xs overflow-x-auto max-w-full" style="background: var(--tab-bg); border-color: var(--border);">
+            <button role="tab" aria-selected="true" data-tab="tab-3d" class="tab-btn segmented-tab active px-3 py-1 font-medium whitespace-nowrap">
               3D Сетка
             </button>
-            <button data-tab="tab-reservoir" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" aria-selected="false" data-tab="tab-reservoir" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               2D Срезы
             </button>
-            <button data-tab="tab-qc" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" aria-selected="false" data-tab="tab-qc" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               Контроль качества
             </button>
-            <button data-tab="tab-flow" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" aria-selected="false" data-tab="tab-flow" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               Добыча
             </button>
-            <button data-tab="tab-files" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" aria-selected="false" data-tab="tab-files" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               Текстовые файлы
             </button>
           </div>
@@ -457,7 +457,7 @@
         </div>
 
         <!-- TAB 1 (DEFAULT): 3D Mesh -->
-        <div id="tab-3d" class="tab-content flex-1 p-4 flex flex-col min-h-[460px] lg:overflow-hidden">
+        <div id="tab-3d" class="tab-content flex-1 p-4 flex flex-col min-h-[460px] lg:overflow-y-auto custom-scrollbar">
           <div id="grid-3d-wrapper" class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-4 min-h-0">
             <div id="card-base-3d" class="rounded border flex flex-col overflow-hidden min-h-[380px]" style="background: var(--surface-panel); border-color: var(--border);">
               <div class="px-4 py-2.5 border-b flex justify-between items-center" style="background: var(--surface); border-color: var(--border);">
@@ -477,7 +477,7 @@
         </div>
 
         <!-- TAB 2: 2D Reservoir Maps -->
-        <div id="tab-reservoir" class="tab-content hidden flex-1 p-4 flex flex-col min-h-[460px] lg:overflow-hidden">
+        <div id="tab-reservoir" class="tab-content hidden flex-1 p-4 flex flex-col min-h-[460px] lg:overflow-y-auto custom-scrollbar">
           <div id="grid-2d-wrapper" class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-4 min-h-0">
             <div id="card-base-2d" class="rounded border flex flex-col overflow-hidden min-h-[360px]" style="background: var(--surface-panel); border-color: var(--border);">
               <div class="px-4 py-2.5 border-b flex justify-between items-center" style="background: var(--surface); border-color: var(--border);">
@@ -562,7 +562,7 @@
 
           <!-- Text Code Viewer -->
           <div class="flex-1 flex flex-col min-w-0 min-h-[320px] lg:overflow-hidden" style="background: var(--code-bg);">
-            <div class="h-10 shrink-0 border-b px-4 flex items-center justify-between gap-2" style="background: var(--surface-panel); border-color: var(--border);">
+            <div class="min-h-10 py-1.5 shrink-0 border-b px-4 flex flex-wrap items-center justify-between gap-2" style="background: var(--surface-panel); border-color: var(--border);">
               <div class="flex items-center gap-2 font-mono text-xs min-w-0">
                 <span class="font-semibold truncate" style="color: var(--text-primary);" id="active-filename">-</span>
                 <span class="px-1.5 py-0.5 rounded text-[10px] border shrink-0" style="background: var(--badge-bg); border-color: var(--badge-border); color: var(--text-secondary);" id="active-filesize">0 KB</span>
@@ -579,7 +579,7 @@
             </div>
 
             <div class="flex-1 overflow-auto p-4 custom-scrollbar font-mono text-xs flex" style="background: var(--code-bg);">
-              <div id="code-gutter" class="pr-4 select-none text-right border-r mr-4 leading-relaxed whitespace-pre" style="color: var(--code-gutter); border-color: var(--border-subtle);"></div>
+              <div id="code-gutter" class="hidden pr-4 select-none text-right border-r mr-4 leading-relaxed whitespace-pre" style="color: var(--code-gutter); border-color: var(--border-subtle);"></div>
               <pre id="code-content" class="leading-relaxed whitespace-pre" style="color: var(--code-text);">Выберите файл слева для предпросмотра</pre>
             </div>
           </div>
@@ -592,14 +592,14 @@
   <!-- ========================================================= -->
   <!-- HELP / USER GUIDE MODAL                                   -->
   <!-- ========================================================= -->
-  <div id="help-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[1px]">
+  <div id="help-modal" role="dialog" aria-modal="true" aria-labelledby="help-modal-title" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[1px]">
     <div class="w-full max-w-2xl max-h-[85vh] rounded-lg border shadow-xl flex flex-col overflow-hidden" style="background: var(--surface-panel); border-color: var(--border); color: var(--text-primary);">
       <div class="px-5 py-3.5 border-b flex items-center justify-between" style="background: var(--surface); border-color: var(--border);">
         <div>
-          <h3 class="text-sm font-semibold">Справка · Руководство пользователя SynthFlowGen</h3>
+          <h3 id="help-modal-title" class="text-sm font-semibold">Справка · Руководство пользователя SynthFlowGen</h3>
           <p class="text-[11px]" style="color: var(--text-muted);">Программа-генератор учебных гидродинамических моделей</p>
         </div>
-        <button id="btn-help-close" class="w-7 h-7 rounded border flex items-center justify-center text-sm hover:opacity-80" style="background: var(--btn-secondary-bg); border-color: var(--btn-secondary-border);">
+        <button id="btn-help-close" aria-label="Закрыть справку" class="w-7 h-7 rounded border flex items-center justify-center text-sm hover:opacity-80" style="background: var(--btn-secondary-bg); border-color: var(--btn-secondary-border);">
           ×
         </button>
       </div>
@@ -608,7 +608,7 @@
         <section>
           <h4 class="font-semibold mb-1" style="color: var(--text-primary);">1. Два режима работы генератора</h4>
           <ul class="list-disc pl-5 flex flex-col gap-1">
-            <li><strong style="color: var(--text-primary);">Учебный конструктор:</strong> построение однопластовой модели с нуля в физическом масштабе. Задаются площадь пласта и толщина в метрах, шаг сетки по горизонтали (25–200 м) и вертикали (однопластовая или 40 / 20 / 10 см), свойства нефти (вязкость, плотность, начальное давление) и типовая система расстановки скважин.</li>
+            <li><strong style="color: var(--text-primary);">Учебный конструктор:</strong> построение трёхмерной или однопластовой модели с нуля в физическом масштабе. Задаются площадь пласта и толщина в метрах, шаг сетки по горизонтали (25–200 м) и вертикали (однопластовая или 40 / 20 / 10 см), свойства нефти (вязкость, плотность, начальное давление) и типовая система расстановки скважин.</li>
             <li><strong style="color: var(--text-primary);">Готовая модель:</strong> генерация ансамбля на основе встроенной эталонной сетки <span class="font-mono">EX1 (15×15×6)</span> либо собственного загруженного <span class="font-mono">.ZIP</span>-архива с файлами Eclipse (<span class="font-mono">.DATA</span>, <span class="font-mono">.INC</span>, <span class="font-mono">.SCH</span>).</li>
           </ul>
         </section>
@@ -648,6 +648,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=8"></script>
+  <script src="app.js?v=9"></script>
 </body>
 </html>

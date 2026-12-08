@@ -142,7 +142,7 @@ class GeostatisticalEngine:
             return np.array([], dtype=int), np.array([], dtype=float)
 
         if max_lag is None:
-            max_lag = max(1, n_max // 2)
+            max_lag = min(30, max(1, n_max // 2))
         max_lag = min(max_lag, n_max - 1)
 
         lags = np.arange(1, max_lag + 1)

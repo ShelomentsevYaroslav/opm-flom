@@ -1,15 +1,19 @@
 /**
  * SynthFlowGen Frontend Application
  * - Landing view with dynamic animated 3D reservoir preview
- * - Light theme by default
+ * - Light theme by default with safe localStorage access
  * - Submodule 1 (Educational Cartesian Builder) + Submodule 2 (EX1 / .ZIP Deck Upload)
  * - Contextual toolbar selectors, 5-tab workspace (3D -> 2D -> QC -> Flow -> Files)
  */
 
 const THEME_KEY = 'synthflowgen_theme';
-const BASE_PATH = window.location.pathname.endsWith('/')
-  ? window.location.pathname
-  : window.location.pathname.replace(/\/[^/]*$/, '/');
+const BASE_PATH = (() => {
+  const p = window.location.pathname || '/';
+  if (p.endsWith('/')) return p;
+  const lastSeg = p.split('/').pop() || '';
+  if (lastSeg.includes('.')) return p.replace(/\/[^/]*$/, '/');
+  return p + '/';
+})();
 
 function apiUrl(path) {
   return BASE_PATH + path.replace(/^\//, '');
@@ -32,6 +36,7 @@ const state = {
   activeFileRelPath: null,
   isGenerating: false,
   pollTimer: null,
+  pollFailures: 0,
   systemInfo: null,
 };
 
@@ -42,15 +47,44 @@ function nextSignal(key) {
   return controllers[key].signal;
 }
 
+function abortTabRequests(exceptKey = null) {
+  ['mesh3d', 'slices2d', 'qc', 'flow', 'fileList', 'fileContent'].forEach((k) => {
+    if (k !== exceptKey && controllers[k]) {
+      controllers[k].abort();
+    }
+  });
+}
+
+function formatErrorDetail(detail, fallback) {
+  if (!detail) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const loc = Array.isArray(item.loc) ? item.loc[item.loc.length - 1] : '';
+          return loc ? `${loc}: ${item.msg || JSON.stringify(item)}` : (item.msg || JSON.stringify(item));
+        }
+        return String(item);
+      })
+      .join('; ');
+  }
+  if (typeof detail === 'object') return detail.message || JSON.stringify(detail);
+  return String(detail);
+}
+
 async function fetchJson(path, options = {}) {
   const res = await fetch(apiUrl(path), options);
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
       const errData = await res.json();
-      if (errData && errData.detail) detail = errData.detail;
+      if (errData && errData.detail !== undefined) {
+        detail = formatErrorDetail(errData.detail, detail);
+      }
     } catch (_) {
-      // ignore non-json errors
+      // ignore non-json responses
     }
     throw new Error(detail);
   }
@@ -64,6 +98,7 @@ function isDarkTheme() {
 function getPlotlyColors() {
   const dark = isDarkTheme();
   return {
+    fontFamily: '"PT Serif", Georgia, "Times New Roman", serif',
     text: dark ? '#f4f4f5' : '#09090b',
     muted: dark ? '#a1a1aa' : '#52525b',
     grid: dark ? '#27272a' : '#e4e4e7',
@@ -74,6 +109,63 @@ function getPlotlyColors() {
   };
 }
 
+function safeMinMax(arr) {
+  if (!arr || arr.length === 0) return [0, 1];
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < arr.length; i++) {
+    const v = Number(arr[i]);
+    if (!Number.isFinite(v)) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
+  return [min, max];
+}
+
+function safePurge(plotId) {
+  const el = document.getElementById(plotId);
+  if (el && typeof Plotly !== 'undefined') {
+    try {
+      Plotly.purge(el);
+    } catch (_) {
+      // ignore
+    }
+  }
+}
+
+function showPlotError(plotIds, message) {
+  const colors = getPlotlyColors();
+  plotIds.forEach((pid) => {
+    const el = document.getElementById(pid);
+    if (!el) return;
+    safePurge(pid);
+    Plotly.newPlot(
+      el,
+      [],
+      {
+        paper_bgcolor: colors.paper,
+        plot_bgcolor: colors.plot,
+        font: { family: colors.fontFamily, color: colors.text },
+        xaxis: { visible: false },
+        yaxis: { visible: false },
+        annotations: [
+          {
+            text: `Ошибка загрузки: ${message}`,
+            xref: 'paper',
+            yref: 'paper',
+            x: 0.5,
+            y: 0.5,
+            showarrow: false,
+            font: { family: colors.fontFamily, size: 12, color: '#dc2626' },
+          },
+        ],
+      },
+      { responsive: true, displayModeBar: false }
+    );
+  });
+}
+
 function getWellPatternLabel(code) {
   const map = {
     five_spot: 'Пятиточечная',
@@ -81,6 +173,16 @@ function getWellPatternLabel(code) {
     line_drive: 'Линейно-рядная',
     peripheral: 'Периметральная',
     deck_wells: 'Скважины из модели',
+  };
+  return map[code] || code || '-';
+}
+
+function translateContinuity(code) {
+  const map = {
+    PRESERVED: 'Сохранена',
+    WEAK_OR_INDEPENDENT: 'Слабая',
+    SINGLE_LAYER: 'Однопластовая',
+    UNIFORM: 'Однородная',
   };
   return map[code] || code || '-';
 }
@@ -95,6 +197,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindEvents();
   updateGridCalculation();
   updateContextualToolbar();
+  updateLayerLabel();
   await loadSystemInfo();
   await loadEnsembles();
 });
@@ -103,16 +206,31 @@ document.addEventListener('DOMContentLoaded', async () => {
 // Theme Management (Light by default)
 // ==========================================
 
+function readStorage(key) {
+  try {
+    return window.localStorage.getItem(key);
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeStorage(key, val) {
+  try {
+    window.localStorage.setItem(key, val);
+  } catch (_) {
+    // ignore storage errors in restricted contexts
+  }
+}
+
 function initTheme() {
-  const saved = localStorage.getItem(THEME_KEY);
-  const dark = saved === 'dark';
-  applyTheme(dark);
+  const saved = readStorage(THEME_KEY);
+  applyTheme(saved === 'dark');
 }
 
 function applyTheme(dark) {
   state.theme = dark ? 'dark' : 'light';
   document.documentElement.classList.toggle('dark', dark);
-  localStorage.setItem(THEME_KEY, state.theme);
+  writeStorage(THEME_KEY, state.theme);
   const label = dark ? 'Светлая тема' : 'Тёмная тема';
   const btn1 = document.getElementById('btn-toggle-theme');
   const btn2 = document.getElementById('btn-landing-theme');
@@ -145,7 +263,6 @@ function initLandingCanvas() {
   let t = 0;
 
   function valToColor(v) {
-    // Clean Viridis-inspired ramp (0..1)
     const c = Math.max(0, Math.min(1, v));
     const r = Math.round(68 + c * (253 - 68) * (c > 0.45 ? 1 : 0.35));
     const g = Math.round(1 + c * 220);
@@ -168,8 +285,8 @@ function initLandingCanvas() {
 
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(320, Math.floor(rect.width));
-    const h = Math.max(240, Math.floor(rect.height));
+    const w = Math.max(200, Math.floor(rect.width));
+    const h = Math.max(180, Math.floor(rect.height));
     if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
       canvas.width = w * dpr;
       canvas.height = h * dpr;
@@ -199,7 +316,6 @@ function initLandingCanvas() {
       labelEl.textContent = titles[seedPhase];
     }
 
-    // Draw cells back-to-front (painter's algorithm)
     for (let k = 0; k < NZ; k++) {
       for (let j = 0; j < NY; j++) {
         for (let i = 0; i < NX; i++) {
@@ -215,7 +331,6 @@ function initLandingCanvas() {
           const [x2, y2] = isoProject(i + 1, j + 1, k, cx, cy, tileW, tileH, layerGap);
           const [x3, y3] = isoProject(i, j + 1, k, cx, cy, tileW, tileH, layerGap);
 
-          // Top face (draw top layer or exposed border)
           if (k === NZ - 1 || i === NX - 1 || j === NY - 1) {
             ctx.beginPath();
             ctx.moveTo(x0, y0);
@@ -230,7 +345,6 @@ function initLandingCanvas() {
             ctx.stroke();
           }
 
-          // Right side wall
           if (i === NX - 1) {
             ctx.beginPath();
             ctx.moveTo(x1, y1);
@@ -245,7 +359,6 @@ function initLandingCanvas() {
             ctx.stroke();
           }
 
-          // Left side wall
           if (j === NY - 1) {
             ctx.beginPath();
             ctx.moveTo(x3, y3);
@@ -263,7 +376,6 @@ function initLandingCanvas() {
       }
     }
 
-    // Draw 5-spot wells on top surface
     const wells = [
       { gx: NX / 2, gy: NY / 2, color: '#dc2626', label: 'P1' },
       { gx: 1.5, gy: 1.5, color: '#2563eb', label: 'I1' },
@@ -302,10 +414,15 @@ function initLandingCanvas() {
 function enterWorkspace() {
   document.getElementById('landing-view').classList.add('hidden');
   document.getElementById('workspace-view').classList.remove('hidden');
+  if (landingAnimRaf) {
+    cancelAnimationFrame(landingAnimRaf);
+    landingAnimRaf = null;
+  }
   setTimeout(() => refreshActiveTabView(), 30);
 }
 
 function returnToLanding() {
+  abortTabRequests();
   document.getElementById('workspace-view').classList.add('hidden');
   document.getElementById('landing-view').classList.remove('hidden');
   initLandingCanvas();
@@ -317,6 +434,8 @@ function returnToLanding() {
 
 function openHelpModal() {
   document.getElementById('help-modal').classList.remove('hidden');
+  const closeBtn = document.getElementById('btn-help-close');
+  if (closeBtn) closeBtn.focus();
 }
 
 function closeHelpModal() {
@@ -328,14 +447,12 @@ function closeHelpModal() {
 // ==========================================
 
 function bindEvents() {
-  // Landing & Header navigation
   document.getElementById('btn-enter-workspace').addEventListener('click', enterWorkspace);
   document.getElementById('btn-enter-top').addEventListener('click', enterWorkspace);
   document.getElementById('btn-back-landing').addEventListener('click', returnToLanding);
   document.getElementById('btn-toggle-theme').addEventListener('click', toggleTheme);
   document.getElementById('btn-landing-theme').addEventListener('click', toggleTheme);
 
-  // Help Modal
   document.getElementById('btn-help').addEventListener('click', openHelpModal);
   document.getElementById('btn-landing-help').addEventListener('click', openHelpModal);
   document.getElementById('btn-landing-help-cta').addEventListener('click', openHelpModal);
@@ -348,16 +465,13 @@ function bindEvents() {
     if (e.key === 'Escape') closeHelpModal();
   });
 
-  // Submodule switcher
   document.getElementById('btn-mode-builder').addEventListener('click', () => setGenerationMode('builder'));
   document.getElementById('btn-mode-deck').addEventListener('click', () => setGenerationMode('deck'));
 
-  // Builder grid inputs
   ['builder-area', 'builder-thickness', 'builder-dxy', 'builder-dz'].forEach((id) => {
     document.getElementById(id).addEventListener('change', updateGridCalculation);
   });
 
-  // Deck source switch & ZIP upload
   document.getElementById('deck-source-ex1').addEventListener('change', updateDeckSourceUI);
   document.getElementById('deck-source-upload').addEventListener('change', updateDeckSourceUI);
   document.getElementById('btn-pick-zip').addEventListener('click', () => {
@@ -365,7 +479,6 @@ function bindEvents() {
   });
   document.getElementById('input-deck-zip').addEventListener('change', handleZipUpload);
 
-  // Geostatistic sliders
   document.getElementById('input-n-models').addEventListener('input', (e) => {
     document.getElementById('val-n-models').textContent = e.target.value;
   });
@@ -385,7 +498,6 @@ function bindEvents() {
     document.getElementById('val-aniso').textContent = parseFloat(e.target.value).toFixed(2);
   });
 
-  // Collector preset adjusts perturbation & anisotropy softly
   document.getElementById('preset-selector').addEventListener('change', (e) => {
     const val = e.target.value;
     if (val === 'carbonate') {
@@ -402,17 +514,16 @@ function bindEvents() {
     document.getElementById('val-aniso').textContent = parseFloat(document.getElementById('input-aniso').value).toFixed(2);
   });
 
-  // Tabs
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  // Toolbar selectors
   document.getElementById('ensemble-selector').addEventListener('change', (e) => {
     if (e.target.value) selectEnsemble(e.target.value);
   });
   document.getElementById('active-model-select').addEventListener('change', (e) => {
     state.activeModel = e.target.value;
+    resetFileViewerState();
     refreshActiveTabView();
   });
   document.getElementById('active-property').addEventListener('change', (e) => {
@@ -426,6 +537,7 @@ function bindEvents() {
       state.layerK--;
       updateLayerLabel();
       if (state.activeTab === 'tab-reservoir') renderReservoirViews();
+      else if (state.activeTab === 'tab-3d') render3DMesh();
     }
   });
   document.getElementById('btn-layer-next').addEventListener('click', () => {
@@ -433,10 +545,10 @@ function bindEvents() {
       state.layerK++;
       updateLayerLabel();
       if (state.activeTab === 'tab-reservoir') renderReservoirViews();
+      else if (state.activeTab === 'tab-3d') render3DMesh();
     }
   });
 
-  // Actions: Generate & Export
   document.getElementById('btn-generate').addEventListener('click', startBatchGeneration);
   document.getElementById('btn-download-ensemble').addEventListener('click', () => {
     if (!state.activeEnsemble) return;
@@ -452,15 +564,37 @@ function bindEvents() {
     downloadFromApi(`api/export-zip?${qs.toString()}`);
   });
 
-  document.getElementById('btn-copy-code').addEventListener('click', () => {
+  document.getElementById('btn-copy-code').addEventListener('click', async () => {
+    if (!state.activeFileRelPath) return;
     const code = document.getElementById('code-content').textContent;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(code).catch(() => {});
-    }
     const btn = document.getElementById('btn-copy-code');
-    btn.textContent = 'Скопировано';
+    let copied = false;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(code);
+        copied = true;
+      } catch (_) {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      const ta = document.createElement('textarea');
+      ta.value = code;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        copied = document.execCommand('copy');
+      } catch (_) {
+        copied = false;
+      }
+      document.body.removeChild(ta);
+    }
+    btn.textContent = copied ? 'Скопировано' : 'Не удалось';
     setTimeout(() => { btn.textContent = 'Копировать'; }, 1400);
   });
+
   document.getElementById('btn-download-single-file').addEventListener('click', () => {
     if (!state.activeEnsemble || !state.activeModel || !state.activeFileRelPath) return;
     const qs = new URLSearchParams({
@@ -479,6 +613,17 @@ function downloadFromApi(pathWithQuery) {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+}
+
+function resetFileViewerState() {
+  state.activeFileRelPath = null;
+  document.getElementById('active-filename').textContent = '-';
+  document.getElementById('active-filesize').textContent = '0 KB';
+  document.getElementById('active-file-trunc').classList.add('hidden');
+  const gutter = document.getElementById('code-gutter');
+  gutter.textContent = '';
+  gutter.classList.add('hidden');
+  document.getElementById('code-content').textContent = 'Выберите файл слева для предпросмотра';
 }
 
 function setGenerationMode(mode) {
@@ -544,8 +689,13 @@ function updateGridCalculation() {
       genBtn.style.opacity = overLimit ? '0.5' : '1';
     }
   } else {
-    rzInput.disabled = false;
-    rzLabel.textContent = `${parseFloat(rzInput.value).toFixed(1)} слоёв`;
+    const isSingleUpload =
+      state.deckSource === 'upload' &&
+      state.uploadedDeck &&
+      Array.isArray(state.uploadedDeck.dimens) &&
+      state.uploadedDeck.dimens[2] === 1;
+    rzInput.disabled = Boolean(isSingleUpload);
+    rzLabel.textContent = isSingleUpload ? 'Однопластовая (Nz=1)' : `${parseFloat(rzInput.value).toFixed(1)} слоёв`;
     if (!state.isGenerating) {
       genBtn.disabled = false;
       genBtn.style.opacity = '1';
@@ -557,27 +707,43 @@ async function handleZipUpload(event) {
   const file = event.target.files?.[0];
   if (!file) return;
   const statusEl = document.getElementById('upload-status-card');
+  const pickBtn = document.getElementById('btn-pick-zip');
+  pickBtn.disabled = true;
   statusEl.textContent = `Загрузка и разбор ${file.name}...`;
   statusEl.style.color = 'var(--text-secondary)';
 
+  const signal = nextSignal('zipUpload');
   const form = new FormData();
   form.append('file', file);
   try {
-    const res = await fetch(apiUrl('api/upload-model'), { method: 'POST', body: form });
-    const payload = await res.json();
+    const res = await fetch(apiUrl('api/upload-model'), { method: 'POST', body: form, signal });
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch (_) {
+      payload = null;
+    }
     if (!res.ok) {
-      throw new Error(payload?.detail || `HTTP ${res.status}`);
+      const msg = payload && payload.detail !== undefined
+        ? formatErrorDetail(payload.detail, `HTTP ${res.status}`)
+        : `HTTP ${res.status}`;
+      throw new Error(msg);
     }
     state.uploadedDeck = payload;
     const d = payload.dimens;
     statusEl.textContent =
       `Готово: ${payload.filename} | Сетка ${d[0]}×${d[1]}×${d[2]} | Скважин: ${payload.n_wells} | μ=${payload.fluid.oil_viscosity} сП`;
     statusEl.style.color = '#059669';
+    updateGridCalculation();
   } catch (err) {
-    state.uploadedDeck = null;
-    statusEl.textContent = `Ошибка загрузки: ${err.message}`;
-    statusEl.style.color = '#dc2626';
+    if (err.name !== 'AbortError') {
+      state.uploadedDeck = null;
+      statusEl.textContent = `Ошибка загрузки: ${err.message}`;
+      statusEl.style.color = '#dc2626';
+      updateGridCalculation();
+    }
   } finally {
+    pickBtn.disabled = false;
     event.target.value = '';
   }
 }
@@ -594,8 +760,11 @@ function updateContextualToolbar() {
 
 function switchTab(tabId) {
   state.activeTab = tabId;
+  abortTabRequests();
   document.querySelectorAll('.tab-btn').forEach((b) => {
-    b.classList.toggle('active', b.dataset.tab === tabId);
+    const active = b.dataset.tab === tabId;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
   });
   document.querySelectorAll('.tab-content').forEach((pane) => {
     pane.classList.toggle('hidden', pane.id !== tabId);
@@ -607,10 +776,17 @@ function switchTab(tabId) {
 function updateLayerLabel() {
   const suffix = state.maxLayers === 1 ? ' (1 слой)' : '';
   document.getElementById('active-layer-text').textContent = `${state.layerK} / ${state.maxLayers}${suffix}`;
+  document.getElementById('btn-layer-prev').disabled = state.layerK <= 1;
+  document.getElementById('btn-layer-next').disabled = state.layerK >= state.maxLayers;
+}
+
+function isWorkspaceVisible() {
+  const ws = document.getElementById('workspace-view');
+  return Boolean(ws && !ws.classList.contains('hidden'));
 }
 
 function refreshActiveTabView() {
-  if (!state.activeEnsemble) return;
+  if (!state.activeEnsemble || !isWorkspaceVisible()) return;
   if (state.activeTab === 'tab-3d') {
     render3DMesh();
   } else if (state.activeTab === 'tab-reservoir') {
@@ -633,9 +809,21 @@ async function loadSystemInfo() {
     const data = await fetchJson('api/system');
     state.systemInfo = data;
     if (data.max_web_cells) state.maxWebCells = data.max_web_cells;
+    updateGridCalculation();
   } catch (err) {
     console.warn('Failed loading system info', err);
   }
+}
+
+function clearWorkspaceForEmptyEnsembles() {
+  state.activeEnsemble = null;
+  state.activeEnsembleMeta = null;
+  state.activeModel = '';
+  document.getElementById('header-grid-badge').textContent = 'Сетка: -';
+  const modSel = document.getElementById('active-model-select');
+  modSel.innerHTML = '';
+  resetFileViewerState();
+  ['plot-base-3d', 'plot-synth-3d', 'plot-base-2d', 'plot-synth-2d', 'plot-variograms', 'plot-crossplot', 'plot-flow-fopr', 'plot-flow-fwct'].forEach(safePurge);
 }
 
 async function loadEnsembles() {
@@ -651,6 +839,7 @@ async function loadEnsembles() {
       opt.value = '';
       opt.textContent = 'Нет ансамблей — нажмите «Сгенерировать»';
       sel.appendChild(opt);
+      clearWorkspaceForEmptyEnsembles();
       return;
     }
 
@@ -674,10 +863,13 @@ async function loadEnsembles() {
 }
 
 async function selectEnsemble(ensembleId) {
-  state.activeEnsemble = ensembleId;
+  const signal = nextSignal('ensembleDetails');
+  const prevEnsemble = state.activeEnsemble;
   try {
-    const details = await fetchJson(`api/ensemble-details?${new URLSearchParams({ ensemble_id: ensembleId })}`);
+    const details = await fetchJson(`api/ensemble-details?${new URLSearchParams({ ensemble_id: ensembleId })}`, { signal });
+    state.activeEnsemble = ensembleId;
     state.activeEnsembleMeta = details;
+    resetFileViewerState();
 
     const dims = details.dimens || [15, 15, 6];
     state.maxLayers = Math.max(1, parseInt(dims[2], 10) || 1);
@@ -706,7 +898,12 @@ async function selectEnsemble(ensembleId) {
 
     refreshActiveTabView();
   } catch (err) {
-    console.error('Error loading ensemble details', err);
+    if (err.name !== 'AbortError') {
+      console.error('Error loading ensemble details', err);
+      const sel = document.getElementById('ensemble-selector');
+      if (prevEnsemble && sel) sel.value = prevEnsemble;
+      showPlotError(['plot-synth-3d', 'plot-synth-2d'], err.message);
+    }
   }
 }
 
@@ -716,7 +913,7 @@ async function selectEnsemble(ensembleId) {
 
 function isEx1BaselineMode() {
   const m = state.activeEnsembleMeta;
-  return Boolean(m && m.mode === 'deck' && m.source_label === 'HEAD_OF_MODEL_1.DATA');
+  return Boolean(m && (m.is_ex1_baseline || (m.mode === 'deck' && m.source_label === 'HEAD_OF_MODEL_1.DATA')));
 }
 
 async function render3DMesh() {
@@ -734,6 +931,7 @@ async function render3DMesh() {
   baseCard.classList.toggle('hidden', !showBase);
   wrapper.classList.toggle('lg:grid-cols-2', showBase);
   wrapper.classList.toggle('lg:grid-cols-1', !showBase);
+  if (!showBase) safePurge('plot-base-3d');
 
   const reqs = [
     fetchJson(`api/model-3d?${new URLSearchParams({ ensemble_id: ensId, model_id: modId, property_name: prop })}`, { signal }),
@@ -746,6 +944,7 @@ async function render3DMesh() {
     const [synthData, baseData] = await Promise.all(reqs);
 
     if (showBase && baseData) {
+      document.getElementById('base-3d-stats').textContent = `${baseData.nx}×${baseData.ny}×${baseData.nz} | ${prop}`;
       Plotly.newPlot('plot-base-3d', [
         {
           type: 'scatter3d',
@@ -758,19 +957,25 @@ async function render3DMesh() {
             color: baseData.values,
             colorscale: themeColors.colorscale,
             opacity: 0.88,
-            colorbar: { title: prop, thickness: 12, len: 0.72, tickfont: { color: themeColors.muted, size: 10 } },
+            colorbar: {
+              title: { text: prop, font: { color: themeColors.muted, size: 11 } },
+              thickness: 12,
+              len: 0.72,
+              tickfont: { color: themeColors.muted, size: 10 },
+            },
           },
           hovertemplate: 'X:%{x} Y:%{y} Z:%{z}<br>Значение: %{marker.color:.3f}<extra></extra>',
         },
       ], {
         paper_bgcolor: themeColors.paper,
+        font: { family: themeColors.fontFamily, color: themeColors.text },
         margin: { t: 10, b: 10, l: 10, r: 10 },
         scene: {
           aspectmode: 'manual',
           aspectratio: { x: 1.2, y: 1.2, z: 0.6 },
-          xaxis: { title: 'I (X)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
-          yaxis: { title: 'J (Y)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
-          zaxis: { title: 'K (Слой)', autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+          xaxis: { title: { text: 'I (X)', font: { color: themeColors.muted, size: 10 } }, gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+          yaxis: { title: { text: 'J (Y)', font: { color: themeColors.muted, size: 10 } }, gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+          zaxis: { title: { text: 'K (Слой)', font: { color: themeColors.muted, size: 10 } }, autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
         },
       }, { responsive: true, displayModeBar: false });
     }
@@ -778,12 +983,13 @@ async function render3DMesh() {
     const dx = synthData.dx || 50;
     const dy = synthData.dy || 50;
     const dz = synthData.dz || 5;
-    const minVal = Math.min(...synthData.values);
-    const maxVal = Math.max(...synthData.values);
+    const [minVal, maxVal] = safeMinMax(synthData.values);
     const wells = synthData.wells || [];
+    const activeK0 = Math.min(Math.max(0, state.layerK - 1), Math.max(0, synthData.nz - 1));
 
+    const layerSuffix = synthData.nz > 1 ? ` | Слой ${activeK0 + 1}/${synthData.nz}` : '';
     document.getElementById('mesh3d-stats-label').textContent =
-      `${modId} | ${synthData.nx}×${synthData.ny}×${synthData.nz} | min: ${minVal.toFixed(3)} | max: ${maxVal.toFixed(3)}`;
+      `${modId} | ${synthData.nx}×${synthData.ny}×${synthData.nz}${layerSuffix} | min: ${minVal.toFixed(3)} | max: ${maxVal.toFixed(3)}`;
 
     const traces = [
       {
@@ -794,11 +1000,18 @@ async function render3DMesh() {
         y: synthData.y.map((yi) => (yi + 0.5) * dy),
         z: synthData.z.map((zi) => (zi + 0.5) * dz),
         marker: {
-          size: synthData.nz === 1 ? 6 : 4.5,
+          size: synthData.nz === 1 ? 6 : synthData.z.map((zi) => (zi === activeK0 ? 6 : 3.5)),
           color: synthData.values,
+          cmin: minVal,
+          cmax: maxVal > minVal ? maxVal : minVal + 1e-6,
           colorscale: themeColors.colorscale,
-          opacity: 0.88,
-          colorbar: { title: prop, thickness: 12, len: 0.72, tickfont: { color: themeColors.muted, size: 10 } },
+          opacity: synthData.nz === 1 ? 0.9 : 0.82,
+          colorbar: {
+            title: { text: prop, font: { color: themeColors.muted, size: 11 } },
+            thickness: 12,
+            len: 0.72,
+            tickfont: { color: themeColors.muted, size: 10 },
+          },
         },
         hovertemplate: 'X:%{x:.0f}м Y:%{y:.0f}м Z:%{z:.1f}м<br>Значение: %{marker.color:.3f}<extra></extra>',
       },
@@ -840,18 +1053,23 @@ async function render3DMesh() {
     const zAspect = synthData.nz === 1 ? 0.28 : 0.6;
     Plotly.newPlot('plot-synth-3d', traces, {
       paper_bgcolor: themeColors.paper,
+      font: { family: themeColors.fontFamily, color: themeColors.text },
       margin: { t: 10, b: 10, l: 10, r: 10 },
-      legend: { x: 0.01, y: 0.99, font: { color: themeColors.text, size: 10 } },
+      legend: { x: 0.01, y: 0.99, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
       scene: {
         aspectmode: 'manual',
         aspectratio: { x: 1.25, y: 1.25, z: zAspect },
-        xaxis: { title: 'X (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
-        yaxis: { title: 'Y (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
-        zaxis: { title: 'Глубина (м)', autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+        xaxis: { title: { text: 'X (м)', font: { color: themeColors.muted, size: 10 } }, gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+        yaxis: { title: { text: 'Y (м)', font: { color: themeColors.muted, size: 10 } }, gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+        zaxis: { title: { text: 'Глубина (м)', font: { color: themeColors.muted, size: 10 } }, autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
       },
     }, { responsive: true, displayModeBar: false });
   } catch (err) {
-    if (err.name !== 'AbortError') console.error('Failed rendering 3D mesh', err);
+    if (err.name !== 'AbortError') {
+      console.error('Failed rendering 3D mesh', err);
+      document.getElementById('mesh3d-stats-label').textContent = `Ошибка: ${err.message}`;
+      showPlotError(['plot-synth-3d'], err.message);
+    }
   }
 }
 
@@ -874,6 +1092,7 @@ async function renderReservoirViews() {
   document.getElementById('card-base-2d').classList.toggle('hidden', !showBase);
   wrapper.classList.toggle('lg:grid-cols-2', showBase);
   wrapper.classList.toggle('lg:grid-cols-1', !showBase);
+  if (!showBase) safePurge('plot-base-2d');
 
   const reqs = [
     fetchJson(`api/model-slice?${new URLSearchParams({ ensemble_id: ensId, model_id: modId, property_name: prop, layer_k: String(k) })}`, { signal }),
@@ -900,7 +1119,8 @@ async function renderReservoirViews() {
       ], {
         paper_bgcolor: themeColors.paper,
         plot_bgcolor: themeColors.plot,
-        margin: { t: 18, b: 36, l: 42, r: 12 },
+        font: { family: themeColors.fontFamily, color: themeColors.text },
+        margin: { t: 22, b: 40, l: 46, r: 12 },
         xaxis: { title: 'X (I)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
         yaxis: { title: 'Y (J)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 }, scaleanchor: 'x' },
       }, { responsive: true, displayModeBar: false });
@@ -929,45 +1149,63 @@ async function renderReservoirViews() {
     ];
 
     const wells = synthData.wells || [];
+    const wellAnnotations = [];
     const inj = wells.filter((w) => w.type === 'INJ');
     const prod = wells.filter((w) => w.type !== 'INJ');
     if (inj.length > 0) {
       traces.push({
         type: 'scatter',
-        mode: 'markers+text',
+        mode: 'markers',
         name: 'Нагнетательные',
         x: inj.map((w) => (w.i + 0.5) * dx),
         y: inj.map((w) => (w.j + 0.5) * dy),
         text: inj.map((w) => w.name),
-        textposition: 'top center',
-        textfont: { size: 10, color: '#ffffff' },
-        marker: { size: 9, symbol: 'triangle-up', color: '#2563eb', line: { color: '#ffffff', width: 1.5 } },
+        hovertemplate: 'Нагнетательная %{text}<br>X:%{x:.0f}м Y:%{y:.0f}м<extra></extra>',
+        marker: { size: 10, symbol: 'triangle-up', color: '#2563eb', line: { color: '#ffffff', width: 1.5 } },
       });
     }
     if (prod.length > 0) {
       traces.push({
         type: 'scatter',
-        mode: 'markers+text',
+        mode: 'markers',
         name: 'Добывающие',
         x: prod.map((w) => (w.i + 0.5) * dx),
         y: prod.map((w) => (w.j + 0.5) * dy),
         text: prod.map((w) => w.name),
-        textposition: 'top center',
-        textfont: { size: 10, color: '#ffffff' },
-        marker: { size: 9, symbol: 'circle', color: '#dc2626', line: { color: '#ffffff', width: 1.5 } },
+        hovertemplate: 'Добывающая %{text}<br>X:%{x:.0f}м Y:%{y:.0f}м<extra></extra>',
+        marker: { size: 10, symbol: 'circle', color: '#dc2626', line: { color: '#ffffff', width: 1.5 } },
       });
     }
+
+    wells.forEach((w) => {
+      wellAnnotations.push({
+        x: (w.i + 0.5) * dx,
+        y: (w.j + 0.5) * dy,
+        yshift: 14,
+        text: w.name,
+        showarrow: false,
+        font: { family: themeColors.fontFamily, size: 10, color: '#ffffff' },
+        bgcolor: w.type === 'INJ' ? 'rgba(37, 99, 235, 0.86)' : 'rgba(220, 38, 38, 0.86)',
+        borderpad: 2,
+      });
+    });
 
     Plotly.newPlot('plot-synth-2d', traces, {
       paper_bgcolor: themeColors.paper,
       plot_bgcolor: themeColors.plot,
-      margin: { t: 18, b: 40, l: 50, r: 12 },
-      legend: { orientation: 'h', y: 1.07, font: { color: themeColors.text, size: 10 } },
+      font: { family: themeColors.fontFamily, color: themeColors.text },
+      margin: { t: 44, b: 42, l: 52, r: 12 },
+      legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
+      annotations: wellAnnotations,
       xaxis: { title: 'X (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
       yaxis: { title: 'Y (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 }, scaleanchor: 'x' },
     }, { responsive: true, displayModeBar: false });
   } catch (err) {
-    if (err.name !== 'AbortError') console.error('Failed rendering 2D slices', err);
+    if (err.name !== 'AbortError') {
+      console.error('Failed rendering 2D slices', err);
+      document.getElementById('synth-stats-label').textContent = `Ошибка: ${err.message}`;
+      showPlotError(['plot-synth-2d'], err.message);
+    }
   }
 }
 
@@ -993,7 +1231,8 @@ async function renderQcDiagnostic() {
       if (m.single_layer) {
         document.getElementById('qc-z-val').textContent = `Однопластовая (X: ${m.x_lag1_ratio ?? '-'})`;
       } else {
-        document.getElementById('qc-z-val').textContent = `${m.vertical_continuity} (${m.z_lag1_ratio ?? '-'})`;
+        const ruCont = translateContinuity(m.vertical_continuity);
+        document.getElementById('qc-z-val').textContent = `${ruCont} (${m.z_lag1_ratio ?? '-'})`;
       }
       document.getElementById('qc-petro-val').textContent = `R = ${m.petro_corr_r}`;
       document.getElementById('qc-aniso-val').textContent = `Kz/Kx = ${m.anisotropy_kz_kx}`;
@@ -1052,26 +1291,45 @@ async function renderQcDiagnostic() {
     Plotly.newPlot('plot-variograms', varTraces, {
       paper_bgcolor: themeColors.paper,
       plot_bgcolor: themeColors.plot,
-      margin: { t: 18, b: 40, l: 52, r: 15 },
-      legend: { orientation: 'h', y: 1.15, font: { color: themeColors.text, size: 10 } },
+      font: { family: themeColors.fontFamily, color: themeColors.text },
+      margin: { t: 46, b: 42, l: 55, r: 15 },
+      legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
       xaxis: { title: 'Лаг (h, ячеек)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
       yaxis: { title: 'Полудисперсия γ(h)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
     }, { responsive: true, displayModeBar: false });
 
     const crossTraces = [];
     if (data.base_scatter) {
-      crossTraces.push({
-        x: data.base_scatter.poro,
-        y: data.base_scatter.permx,
-        mode: 'markers',
-        name: 'Эталон (EX1)',
-        marker: { color: themeColors.muted, size: 5, opacity: 0.4 },
-      });
+      const bx = [];
+      const by = [];
+      for (let i = 0; i < data.base_scatter.poro.length; i++) {
+        const kVal = data.base_scatter.permx[i];
+        if (kVal > 0) {
+          bx.push(data.base_scatter.poro[i]);
+          by.push(kVal);
+        }
+      }
+      if (bx.length > 0) {
+        crossTraces.push({
+          x: bx,
+          y: by,
+          mode: 'markers',
+          name: 'Эталон (EX1)',
+          marker: { color: themeColors.muted, size: 5, opacity: 0.4 },
+        });
+      }
     }
     if (data.synth_scatter) {
+      const sx = [];
+      const sy = [];
+      for (let i = 0; i < data.synth_scatter.poro.length; i++) {
+        const kVal = data.synth_scatter.permx[i];
+        sx.push(data.synth_scatter.poro[i]);
+        sy.push(Math.max(1e-3, kVal));
+      }
       crossTraces.push({
-        x: data.synth_scatter.poro,
-        y: data.synth_scatter.permx,
+        x: sx,
+        y: sy,
         mode: 'markers',
         name: state.activeModel,
         marker: { color: '#2563eb', size: 5.5, opacity: 0.72 },
@@ -1081,13 +1339,21 @@ async function renderQcDiagnostic() {
     Plotly.newPlot('plot-crossplot', crossTraces, {
       paper_bgcolor: themeColors.paper,
       plot_bgcolor: themeColors.plot,
-      margin: { t: 18, b: 40, l: 55, r: 15 },
-      legend: { orientation: 'h', y: 1.15, font: { color: themeColors.text, size: 10 } },
+      font: { family: themeColors.fontFamily, color: themeColors.text },
+      margin: { t: 46, b: 42, l: 58, r: 15 },
+      legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
       xaxis: { title: 'Пористость PORO (д.ед.)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
       yaxis: { title: 'Проницаемость PERMX (мД)', type: 'log', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
     }, { responsive: true, displayModeBar: false });
   } catch (err) {
-    if (err.name !== 'AbortError') console.error('Failed rendering QC diagnostic', err);
+    if (err.name !== 'AbortError') {
+      console.error('Failed rendering QC diagnostic', err);
+      document.getElementById('qc-score-val').textContent = 'Ошибка';
+      document.getElementById('qc-z-val').textContent = '-';
+      document.getElementById('qc-petro-val').textContent = '-';
+      document.getElementById('qc-aniso-val').textContent = '-';
+      showPlotError(['plot-variograms', 'plot-crossplot'], err.message);
+    }
   }
 }
 
@@ -1173,11 +1439,25 @@ async function renderFlowCurves() {
       });
     }
 
+    const emptyAnnotation = foprTraces.length === 0
+      ? [{
+          text: 'Данные гидродинамического расчёта отсутствуют',
+          xref: 'paper',
+          yref: 'paper',
+          x: 0.5,
+          y: 0.5,
+          showarrow: false,
+          font: { family: themeColors.fontFamily, size: 12, color: themeColors.muted },
+        }]
+      : [];
+
     Plotly.newPlot('plot-flow-fopr', foprTraces, {
       paper_bgcolor: themeColors.paper,
       plot_bgcolor: themeColors.plot,
-      margin: { t: 18, b: 42, l: 55, r: 15 },
-      legend: { orientation: 'h', y: 1.15, font: { color: themeColors.text, size: 10 } },
+      font: { family: themeColors.fontFamily, color: themeColors.text },
+      margin: { t: 46, b: 42, l: 58, r: 15 },
+      legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
+      annotations: emptyAnnotation,
       xaxis: { title: 'Время разработки (сутки)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
       yaxis: { title: 'Дебит нефти (м³/сут)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
     }, { responsive: true, displayModeBar: false });
@@ -1185,13 +1465,19 @@ async function renderFlowCurves() {
     Plotly.newPlot('plot-flow-fwct', fwctTraces, {
       paper_bgcolor: themeColors.paper,
       plot_bgcolor: themeColors.plot,
-      margin: { t: 18, b: 42, l: 55, r: 15 },
-      legend: { orientation: 'h', y: 1.15, font: { color: themeColors.text, size: 10 } },
+      font: { family: themeColors.fontFamily, color: themeColors.text },
+      margin: { t: 46, b: 42, l: 58, r: 15 },
+      legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
+      annotations: emptyAnnotation,
       xaxis: { title: 'Время разработки (сутки)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
       yaxis: { title: 'Обводнённость (%)', range: [0, 100], gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
     }, { responsive: true, displayModeBar: false });
   } catch (err) {
-    if (err.name !== 'AbortError') console.error('Failed rendering flow curves', err);
+    if (err.name !== 'AbortError') {
+      console.error('Failed rendering flow curves', err);
+      document.getElementById('flow-params-banner').textContent = `Ошибка загрузки кривых добычи: ${err.message}`;
+      showPlotError(['plot-flow-fopr', 'plot-flow-fwct'], err.message);
+    }
   }
 }
 
@@ -1203,6 +1489,9 @@ async function loadFileList() {
   const ensId = state.activeEnsemble;
   const modId = state.activeModel;
   if (!ensId || !modId) return;
+
+  if (controllers.fileContent) controllers.fileContent.abort();
+  resetFileViewerState();
 
   const container = document.getElementById('file-tree-container');
   const signal = nextSignal('fileList');
@@ -1254,13 +1543,16 @@ async function loadFileList() {
   } catch (err) {
     if (err.name !== 'AbortError') {
       console.error('Failed loading file list', err);
+      container.innerHTML = '';
+      const errEl = document.createElement('div');
+      errEl.className = 'p-4 text-center text-red-600';
+      errEl.textContent = `Ошибка загрузки: ${err.message}`;
+      container.appendChild(errEl);
     }
   }
 }
 
 async function loadFileContent(relPath, btnElement) {
-  state.activeFileRelPath = relPath;
-
   document.querySelectorAll('.file-tree-item').forEach((b) => {
     b.style.background = 'transparent';
     b.style.borderLeft = '2px solid transparent';
@@ -1279,6 +1571,7 @@ async function loadFileContent(relPath, btnElement) {
     });
     const data = await fetchJson(`api/file-content?${qs.toString()}`, { signal });
 
+    state.activeFileRelPath = relPath;
     document.getElementById('active-filename').textContent = data.filename;
     document.getElementById('active-filesize').textContent = `${(data.size_bytes / 1024).toFixed(1)} KB`;
     document.getElementById('active-file-trunc').classList.toggle('hidden', !data.truncated);
@@ -1287,10 +1580,13 @@ async function loadFileContent(relPath, btnElement) {
     const gutter = document.getElementById('code-gutter');
     const codeEl = document.getElementById('code-content');
     gutter.textContent = lines.map((_, idx) => String(idx + 1)).join('\n');
+    gutter.classList.remove('hidden');
     codeEl.textContent = data.content;
   } catch (err) {
     if (err.name !== 'AbortError') {
       console.error('Failed loading file content', err);
+      resetFileViewerState();
+      document.getElementById('code-content').textContent = `Ошибка чтения файла: ${err.message}`;
     }
   }
 }
@@ -1298,6 +1594,12 @@ async function loadFileContent(relPath, btnElement) {
 // ==========================================
 // Generation Workflow
 // ==========================================
+
+function clampFloat(val, min, max, fallback) {
+  const num = parseFloat(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
 
 async function startBatchGeneration() {
   if (state.isGenerating) return;
@@ -1312,25 +1614,35 @@ async function startBatchGeneration() {
     perturbation_fraction: parseFloat(document.getElementById('input-perturb').value) / 100.0,
     corr_factor: parseFloat(document.getElementById('input-corr').value),
     aniso_z: parseFloat(document.getElementById('input-aniso').value),
-    sim_engine: document.getElementById('input-sim-engine').value,
+    sim_engine: 'proxy',
     run_simulation: true,
     base_seed: Math.floor(Math.random() * 10000) + 1,
   };
 
   if (state.mode === 'builder') {
     const g = getBuilderGridValues();
-    if (g.totalCells > state.maxWebCells) {
-      return;
-    }
+    if (g.totalCells > state.maxWebCells) return;
+
+    const viscInput = document.getElementById('input-oil-viscosity');
+    const densInput = document.getElementById('input-oil-density');
+    const pressInput = document.getElementById('input-initial-pressure');
+
+    const oilVisc = clampFloat(viscInput.value, 0.2, 200.0, 2.5);
+    const oilDens = clampFloat(densInput.value, 600.0, 980.0, 840.0);
+    const initPress = clampFloat(pressInput.value, 30.0, 700.0, 250.0);
+    viscInput.value = oilVisc;
+    densInput.value = oilDens;
+    pressInput.value = initPress;
+
     payload.domain_x_m = g.domain_x_m;
     payload.domain_y_m = g.domain_y_m;
     payload.domain_z_m = g.domain_z_m;
     payload.dxy_m = g.dxy_m;
     payload.dz_mode = g.dz_mode;
     payload.collector_preset = document.getElementById('preset-selector').value;
-    payload.oil_viscosity = parseFloat(document.getElementById('input-oil-viscosity').value) || 2.5;
-    payload.oil_density = parseFloat(document.getElementById('input-oil-density').value) || 840;
-    payload.initial_pressure = parseFloat(document.getElementById('input-initial-pressure').value) || 250;
+    payload.oil_viscosity = oilVisc;
+    payload.oil_density = oilDens;
+    payload.initial_pressure = initPress;
     payload.well_pattern = document.getElementById('builder-well-pattern').value;
   } else {
     payload.deck_source = state.deckSource;
@@ -1346,15 +1658,22 @@ async function startBatchGeneration() {
   }
 
   state.isGenerating = true;
+  state.pollFailures = 0;
   const btn = document.getElementById('btn-generate');
   btn.disabled = true;
   btn.textContent = 'Генерация...';
 
   const progContainer = document.getElementById('gen-progress-container');
+  const progBar = document.getElementById('gen-progress-bar');
+  const progPct = document.getElementById('gen-progress-pct');
+  const progText = document.getElementById('gen-progress-text');
+
   progContainer.classList.remove('hidden');
-  document.getElementById('gen-progress-bar').style.width = '5%';
-  document.getElementById('gen-progress-pct').textContent = '5%';
-  document.getElementById('gen-progress-text').textContent = 'Запуск...';
+  progBar.style.background = 'var(--text-primary)';
+  progBar.style.width = '5%';
+  progPct.textContent = '5%';
+  progText.style.color = 'var(--text-secondary)';
+  progText.textContent = 'Запуск...';
 
   try {
     const data = await fetchJson('api/generate', {
@@ -1363,49 +1682,70 @@ async function startBatchGeneration() {
       body: JSON.stringify(payload),
     });
     if (data.status === 'started') {
-      pollGenerationStatus(data.ensemble_id);
+      scheduleStatusPoll(data.ensemble_id);
     }
   } catch (err) {
     console.error('Generation start error:', err);
-    document.getElementById('gen-progress-text').textContent = `Ошибка: ${err.message}`;
+    progBar.style.background = '#dc2626';
+    progText.style.color = '#dc2626';
+    progText.textContent = `Ошибка: ${err.message}`;
     resetGenerateBtn();
   }
 }
 
-function pollGenerationStatus(expectedEnsembleId) {
-  if (state.pollTimer) clearInterval(state.pollTimer);
+function scheduleStatusPoll(expectedEnsembleId) {
+  if (state.pollTimer) clearTimeout(state.pollTimer);
+  state.pollTimer = setTimeout(() => pollGenerationStatus(expectedEnsembleId), 500);
+}
 
-  state.pollTimer = setInterval(async () => {
-    try {
-      const st = await fetchJson('api/generation-status');
-      const pct = st.total_steps > 0 ? Math.round((st.current_step / st.total_steps) * 100) : 0;
+async function pollGenerationStatus(expectedEnsembleId) {
+  const progContainer = document.getElementById('gen-progress-container');
+  const progBar = document.getElementById('gen-progress-bar');
+  const progPct = document.getElementById('gen-progress-pct');
+  const progText = document.getElementById('gen-progress-text');
 
-      document.getElementById('gen-progress-bar').style.width = `${Math.max(pct, 10)}%`;
-      document.getElementById('gen-progress-pct').textContent = `${pct}%`;
-      document.getElementById('gen-progress-text').textContent = st.message;
+  try {
+    const st = await fetchJson('api/generation-status');
+    state.pollFailures = 0;
+    const pct = st.total_steps > 0 ? Math.round((st.current_step / st.total_steps) * 100) : 0;
 
-      if (!st.is_running) {
-        clearInterval(state.pollTimer);
-        state.pollTimer = null;
-        document.getElementById('gen-progress-bar').style.width = '100%';
-        document.getElementById('gen-progress-pct').textContent = '100%';
-
-        if (st.last_result && st.last_result.success) {
-          state.activeEnsemble = expectedEnsembleId;
-          await loadEnsembles();
-        }
-        setTimeout(() => {
-          document.getElementById('gen-progress-container').classList.add('hidden');
-        }, 1200);
-        resetGenerateBtn();
-      }
-    } catch (err) {
-      console.error('Status polling failed', err);
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-      resetGenerateBtn();
+    if (st.is_running) {
+      progBar.style.width = `${Math.max(pct, 10)}%`;
+      progPct.textContent = `${pct}%`;
+      progText.textContent = st.message;
+      scheduleStatusPoll(expectedEnsembleId);
+      return;
     }
-  }, 500);
+
+    state.pollTimer = null;
+    if (st.last_result && st.last_result.success && st.last_result.ensemble_id === expectedEnsembleId) {
+      progBar.style.width = '100%';
+      progPct.textContent = '100%';
+      progText.textContent = 'Готово!';
+      state.activeEnsemble = expectedEnsembleId;
+      await loadEnsembles();
+      setTimeout(() => {
+        progContainer.classList.add('hidden');
+      }, 1200);
+    } else {
+      progBar.style.background = '#dc2626';
+      progText.style.color = '#dc2626';
+      progText.textContent = st.message || 'Ошибка генерации';
+    }
+    resetGenerateBtn();
+  } catch (err) {
+    state.pollFailures += 1;
+    if (state.pollFailures <= 3) {
+      scheduleStatusPoll(expectedEnsembleId);
+      return;
+    }
+    console.error('Status polling failed', err);
+    state.pollTimer = null;
+    progBar.style.background = '#dc2626';
+    progText.style.color = '#dc2626';
+    progText.textContent = `Потеряна связь с сервером: ${err.message}`;
+    resetGenerateBtn();
+  }
 }
 
 function resetGenerateBtn() {

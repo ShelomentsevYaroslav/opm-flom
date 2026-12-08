@@ -1,6 +1,6 @@
 """
 Synthetic Ensemble Generator Module
-Generates ensembles of geologically realistic 3D synthetic reservoir models
+Generates ensembles of geologically realistic 3D or single-layer synthetic reservoir models
 either from scratch (Cartesian Educational Builder) or from an existing Eclipse .DATA deck
 (built-in EX1 or user-uploaded .ZIP deck).
 """
@@ -25,7 +25,6 @@ from engine.deck_builder import (
 )
 from engine.deck_io import DeckParser
 from engine.geostats import GeostatisticalEngine
-from engine.opm_runner import OpmFlowRunner
 from engine.petrophysics import PetrophysicsEngine
 from engine.proxy_flow import ReservoirProxySimulator
 from engine.validator import ReservoirValidator
@@ -62,9 +61,24 @@ def _locate_property_includes(master_data_path: Path, meta: Dict) -> Dict[str, P
     mapping: Dict[str, Path] = {}
     target_kws = ("PORO", "PERMX", "PERMY", "PERMZ", "NTG")
 
-    for inc_rel in meta.get("includes", []):
-        resolved = DeckParser.resolve_include_path(base_dir, inc_rel)
-        if not resolved or not resolved.is_file():
+    for inc_item in meta.get("includes", []):
+        if isinstance(inc_item, dict):
+            raw_inc = inc_item.get("raw_path") or ""
+            resolved_hint = inc_item.get("resolved_path")
+        else:
+            raw_inc = str(inc_item)
+            resolved_hint = None
+
+        resolved: Optional[Path] = None
+        if resolved_hint:
+            resolved = Path(resolved_hint)
+        elif raw_inc:
+            try:
+                resolved = DeckParser.resolve_include_path(base_dir, raw_inc)
+            except ValueError:
+                continue
+
+        if not resolved or not resolved.is_file() or resolved.is_symlink():
             continue
         try:
             r_res = resolved.resolve()
@@ -75,17 +89,52 @@ def _locate_property_includes(master_data_path: Path, meta: Dict) -> Dict[str, P
 
         rel_to_base = r_res.relative_to(base_dir)
         head_text = r_res.read_text(encoding="utf-8", errors="ignore")[:4000].upper()
-        # Strip -- comment lines before matching keyword
         head_clean = re.sub(r"--[^\n]*", "", head_text)
         tokens = head_clean.split()
+        # Only bind direct single-keyword files so multi-keyword files aren't overwritten blindly
         if tokens and tokens[0] in target_kws:
-            mapping[tokens[0]] = rel_to_base
-            continue
+            # Verify no second target property keyword follows inside the same file
+            other_kws = [k for k in target_kws if k != tokens[0] and re.search(rf"(?m)^\s*{k}\b", head_clean)]
+            if not other_kws:
+                mapping[tokens[0]] = rel_to_base
+                continue
         for kw in target_kws:
             if kw in r_res.stem.upper() and kw not in mapping:
                 mapping[kw] = rel_to_base
 
     return mapping
+
+
+def _patch_deck_for_missing_includes(
+    deck_text: str,
+    model_id: str,
+    unmapped_kws: List[str],
+) -> str:
+    """Replace inline keyword blocks or insert INCLUDE directives under GRID for unmapped properties."""
+    if not unmapped_kws:
+        return deck_text
+
+    updated = deck_text
+    include_snippets: List[str] = []
+    for kw in unmapped_kws:
+        rel_inc = f"LIBRARY_OF_MODULS/{model_id}_{kw}.inc"
+        # Strip inline keyword block if present inside .DATA
+        inline_pat = re.compile(rf"(?im)^\s*{re.escape(kw)}\b[^\n]*\n.*?/", re.DOTALL)
+        if inline_pat.search(updated):
+            updated = inline_pat.sub(f"INCLUDE\n  '{rel_inc}' /", updated, count=1)
+        else:
+            include_snippets.append(f"INCLUDE\n  '{rel_inc}' /")
+
+    if include_snippets:
+        joined = "\n".join(include_snippets)
+        if re.search(r"(?im)^\s*PROPS\b", updated):
+            updated = re.sub(r"(?im)(^\s*PROPS\b)", f"{joined}\n\n\\1", updated, count=1)
+        elif re.search(r"(?im)^\s*GRID\b", updated):
+            updated = re.sub(r"(?im)(^\s*GRID\b[^\n]*\n)", f"\\1\n{joined}\n", updated, count=1)
+        else:
+            updated = f"{updated.rstrip()}\n{joined}\n"
+
+    return updated
 
 
 class SyntheticDataGenerator:
@@ -96,9 +145,8 @@ class SyntheticDataGenerator:
 
     def __init__(self, base_model_path: Optional[Union[str, Path]] = None):
         if base_model_path is None:
-            primary = Path("data/baseline_deck/HEAD_OF_MODEL_1.DATA")
-            fallback = Path("Материалы для работы/HEAD_OF_MODEL_1.DATA")
-            self.base_model_path = primary.resolve() if primary.is_file() else fallback.resolve()
+            project_root = Path(__file__).resolve().parent
+            self.base_model_path = (project_root / "data" / "baseline_deck" / "HEAD_OF_MODEL_1.DATA").resolve()
         else:
             self.base_model_path = Path(base_model_path).resolve()
 
@@ -130,7 +178,7 @@ class SyntheticDataGenerator:
         corr_factor: float = 0.90,
         aniso_z: Optional[float] = None,
         run_simulation: bool = True,
-        sim_engine: str = "proxy",  # 'proxy' | 'opm'
+        sim_engine: str = "proxy",
         base_seed: int = 42,
         output_dir: Optional[Union[str, Path]] = None,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
@@ -149,10 +197,8 @@ class SyntheticDataGenerator:
         source_model_label: Optional[str] = None,
         max_cells: int = MAX_WEB_CELLS,
     ) -> Dict:
-        """
-        Generates N synthetic reservoir realizations with dynamic simulation and ML packaging.
-        """
-        if sim_engine not in {"proxy", "opm"}:
+        """Generates N synthetic reservoir realizations with IMPES dynamic simulation and ML packaging."""
+        if sim_engine != "proxy":
             raise ValueError(f"Unsupported sim_engine: {sim_engine}")
         if mode not in {"builder", "deck"}:
             raise ValueError(f"Unsupported mode: {mode}")
@@ -175,7 +221,6 @@ class SyntheticDataGenerator:
 
             coll = COLLECTOR_BUILDER_DEFAULTS.get(collector_preset, COLLECTOR_BUILDER_DEFAULTS["sandstone"])
             poro_mean = coll["poro_mean"]
-            poro_std = coll["poro_std"]
             perm_base = coll["perm_base_md"]
             slope = 6.5
             calibration = {
@@ -188,18 +233,18 @@ class SyntheticDataGenerator:
                 "ntg_poro_corr": 0.65,
             }
 
-            # Gentle spatial structural trend for educational baseline field
             x_lin = np.linspace(-0.015, 0.015, nx)
             y_lin = np.linspace(-0.012, 0.012, ny)
             z_lin = np.linspace(0.01, -0.01, nz) if nz > 1 else np.array([0.0])
-            ZZ, YY, XX = np.meshgrid(z_lin, y_lin, x_lin, indexing="ij")
-            base_poro = np.clip(poro_mean + XX + YY + ZZ, 0.03, 0.36)
+            zz, yy, xx = np.meshgrid(z_lin, y_lin, x_lin, indexing="ij")
+            base_poro = np.clip(poro_mean + xx + yy + zz, 0.03, 0.36)
 
             wells = generate_well_pattern(nx, ny, nz, pattern=well_pattern, initial_pressure=initial_pressure)
             used_oil_viscosity = float(oil_viscosity)
             used_oil_density = float(oil_density)
             used_initial_pressure = float(initial_pressure)
             prop_inc_map: Dict[str, Path] = {}
+            is_ex1_baseline = False
         else:
             if self.base_model is None or not self.base_model_path.is_file():
                 raise FileNotFoundError(f"Baseline model not found: {self.base_model_path}")
@@ -222,8 +267,12 @@ class SyntheticDataGenerator:
             used_oil_density = float(sim_p.get("oil_density", 719.0))
             used_oil_viscosity = float(sim_p.get("oil_viscosity", 1.2))
             used_initial_pressure = float(sim_p.get("initial_pressure", 276.0))
-            wells = sim_p.get("wells") or None
+            wells = sim_p.get("wells") or generate_well_pattern(nx, ny, nz, "five_spot", used_initial_pressure)
             prop_inc_map = _locate_property_includes(self.base_model_path, self.base_model["meta"])
+            is_ex1_baseline = (
+                self.base_model_path.name == "HEAD_OF_MODEL_1.DATA"
+                and self.base_model_path.parent.name == "baseline_deck"
+            )
 
         effective_rz = 1.0 if nz == 1 else float(rz)
 
@@ -236,9 +285,15 @@ class SyntheticDataGenerator:
             oil_viscosity=used_oil_viscosity,
         )
 
+        builder_steps = None
+        if mode == "builder":
+            step_days = float(max(30, min(240, int(round((domain_x_m * domain_y_m) / 8000.0 / 30.0) * 30))))
+            builder_steps = [step_days * m for m in range(1, 25)]
+
         ensemble_meta = {
             "created_at": datetime.now().isoformat(),
             "mode": mode,
+            "is_ex1_baseline": is_ex1_baseline,
             "source_label": source_model_label or ("Учебный конструктор" if mode == "builder" else self.base_model_path.name),
             "n_models": n_models,
             "dimens": list(dimens),
@@ -254,7 +309,7 @@ class SyntheticDataGenerator:
                 "initial_pressure": round(used_initial_pressure, 2),
             },
             "well_pattern": well_pattern if mode == "builder" else "deck_wells",
-            "wells": wells if wells is not None else ReservoirProxySimulator.DEFAULT_WELLS,
+            "wells": wells,
             "parameters": {
                 "rx": rx,
                 "ry": ry,
@@ -263,7 +318,7 @@ class SyntheticDataGenerator:
                 "perturbation_fraction": perturbation_fraction,
                 "corr_factor": corr_factor,
                 "aniso_z": aniso_z or calibration.get("anisotropy_z", 0.2),
-                "sim_engine": sim_engine,
+                "sim_engine": "proxy",
                 "collector_preset": collector_preset,
             },
             "models": [],
@@ -278,11 +333,6 @@ class SyntheticDataGenerator:
         curve_fwpr = []
         curve_fwct = []
         csv_rows = []
-
-        builder_steps = None
-        if mode == "builder":
-            step_days = float(max(30, min(240, int(round((domain_x_m * domain_y_m) / 8000.0 / 30.0) * 30))))
-            builder_steps = [step_days * m for m in range(1, 25)]
 
         for i in range(1, n_models + 1):
             seed = base_seed + i * 17
@@ -338,7 +388,7 @@ class SyntheticDataGenerator:
             if mode == "builder":
                 for kw in ("PORO", "PERMX", "PERMY", "PERMZ", "NTG"):
                     DeckParser.write_property_inc(inc_dir / f"{model_id}_{kw}.inc", kw, synth_props[kw])
-                master_data_file = write_cartesian_deck(
+                write_cartesian_deck(
                     model_dir=model_dir,
                     model_name=model_id,
                     dimens=dimens,
@@ -349,50 +399,47 @@ class SyntheticDataGenerator:
                     oil_viscosity=used_oil_viscosity,
                     initial_pressure=used_initial_pressure,
                     wells=wells,
+                    timesteps_days=builder_steps,
                 )
             else:
                 _copy_deck_tree(self.base_model_path.parent, model_dir)
-                # Overwrite detected include files (for EX1 or arbitrary uploaded deck)
+                unmapped_kws: List[str] = []
                 for kw in ("PORO", "PERMX", "PERMY", "PERMZ", "NTG"):
                     if kw in prop_inc_map:
                         out_inc = model_dir / prop_inc_map[kw]
                     else:
-                        out_inc = inc_dir / f"EX1_{kw}.inc"
+                        out_inc = inc_dir / f"{model_id}_{kw}.inc"
+                        unmapped_kws.append(kw)
                     DeckParser.write_property_inc(out_inc, kw, synth_props[kw])
 
                 master_data_file = model_dir / f"{model_id}.DATA"
                 base_text = self.base_model_path.read_text(encoding="utf-8", errors="ignore")
-                base_text = base_text.replace("SCHEDULE.SCH", "SCHEDULRE.SCH") if (inc_dir / "SCHEDULRE.SCH").exists() else base_text
-                base_text = base_text.replace("EX1 - FIRST TUTORIAL FOR SCHEDULE", f"SYNTHETIC MODEL {model_id} (Seed {seed})")
+                if (inc_dir / "SCHEDULRE.SCH").exists():
+                    base_text = base_text.replace("SCHEDULE.SCH", "SCHEDULRE.SCH")
+                base_text = base_text.replace(
+                    "EX1 - FIRST TUTORIAL FOR SCHEDULE",
+                    f"SYNTHETIC MODEL {model_id} (Seed {seed})",
+                )
+                if unmapped_kws:
+                    base_text = _patch_deck_for_missing_includes(base_text, model_id, unmapped_kws)
                 master_data_file.write_text(base_text, encoding="utf-8")
 
-                # Remove duplicate original .DATA file in model_dir if different name
                 orig_copy = model_dir / self.base_model_path.name
                 if orig_copy.exists() and orig_copy.resolve() != master_data_file.resolve():
                     orig_copy.unlink()
 
-            # 5. Hydrodynamic Simulation
+            # 5. Hydrodynamic Simulation (3D IMPES Proxy)
             sim_results = None
-            actual_engine = sim_engine
             if run_simulation:
-                if sim_engine == "opm":
-                    opm_res = OpmFlowRunner.run_flow_simulation(master_data_file, output_dir=model_dir)
-                    if not opm_res["success"]:
-                        actual_engine = "proxy"
-                        sim_results = proxy_sim.simulate(
-                            synth_props["PORO"], synth_props["PERMX"], synth_props["PERMY"], synth_props["PERMZ"],
-                            timesteps_days=builder_steps, wells=wells,
-                        )
-                    else:
-                        sim_results = {"engine": "opm", "details": opm_res}
-                else:
-                    actual_engine = "proxy"
-                    sim_results = proxy_sim.simulate(
-                        synth_props["PORO"], synth_props["PERMX"], synth_props["PERMY"], synth_props["PERMZ"],
-                        timesteps_days=builder_steps, wells=wells,
-                    )
+                sim_results = proxy_sim.simulate(
+                    synth_props["PORO"],
+                    synth_props["PERMX"],
+                    synth_props["PERMY"],
+                    synth_props["PERMZ"],
+                    timesteps_days=builder_steps,
+                    wells=wells,
+                )
 
-            # Store in ML ensemble arrays
             cube_poro.append(synth_props["PORO"])
             cube_permx.append(synth_props["PERMX"])
             cube_permy.append(synth_props["PERMY"])
@@ -429,7 +476,7 @@ class SyntheticDataGenerator:
                     "qc": qc_report,
                     "simulation": {
                         "completed": sim_results is not None,
-                        "engine": actual_engine,
+                        "engine": "proxy",
                     },
                 }
             )

@@ -1,4 +1,4 @@
-/* OPM-Synth Studio Design System: Light & Dark */
+/* SynthFlowGen Design System: Light & Dark */
 
 :root {
   color-scheme: light;
@@ -10,9 +10,9 @@
   --border-subtle: #f0f0f3;
   --text-primary: #09090b;
   --text-secondary: #52525b;
-  --text-muted: #71717a;
+  --text-muted: #52525b;
   --code-bg: #fafafa;
-  --code-gutter: #a1a1aa;
+  --code-gutter: #64748b;
   --code-text: #18181b;
   --btn-primary-bg: #18181b;
   --btn-primary-text: #ffffff;
@@ -41,9 +41,9 @@ html.dark {
   --border-subtle: #18181c;
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
-  --text-muted: #71717a;
+  --text-muted: #a1a1aa;
   --code-bg: #09090b;
-  --code-gutter: #52525b;
+  --code-gutter: #94a3b8;
   --code-text: #e4e4e7;
   --btn-primary-bg: #f4f4f5;
   --btn-primary-text: #09090b;
@@ -112,12 +112,18 @@ input[type="range"]:disabled {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
 }
 
-/* Code viewer line numbers */
-.code-line-number {
-  color: var(--code-gutter);
-  user-select: none;
-  text-align: right;
-  padding-right: 1rem;
+/* Code viewer alignment */
+#code-gutter,
+#code-content {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.625;
+}
+
+#code-gutter {
+  position: sticky;
+  left: 0;
+  background-color: var(--code-bg);
 }
 
 /* Sliders */
@@ -126,13 +132,6 @@ input[type="range"] {
   background: var(--border);
   accent-color: var(--text-primary);
   border-radius: 1px;
-}
-
-/* Code typography */
-pre code {
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11.5px;
-  line-height: 1.6;
 }
 
 /* Select and dropdown options fix (ensures contrast in both dark and light modes) */
@@ -173,6 +172,7 @@ html.dark .landing-grid-bg {
 
 .mode-pill-btn {
   color: var(--text-secondary);
+  border: 1px solid transparent;
   transition: all 0.16s ease;
 }
 

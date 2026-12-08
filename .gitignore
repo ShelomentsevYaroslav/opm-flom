@@ -6,15 +6,20 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.coverage
+htmlcov/
 
 # Environments
 venv/
+.venv/
 env/
 .env
+.env.*
+!.env.example
 
-# Generated batch runs (preserve output directory structure, ignore bulk data)
-output/ensemble_*
-output/*.npz
+# Generated batch runs and uploads (preserve output directory placeholder)
+output/*
+!output/.gitkeep
 
 # OS and IDE files
 .DS_Store
@@ -23,13 +28,8 @@ Thumbs.db
 .idea/
 *.log
 
-# Private assignment materials and raw notes
+# Private assignment materials and raw screenshots
 screenshots/
 Материалы для работы/
 *Материалы*
-*.jpg
-*.png
-*.mp4
-*.gif
-*.txt
-!requirements.txt
+demo_opm_synth.mp4

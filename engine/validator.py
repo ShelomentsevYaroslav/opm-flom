@@ -95,9 +95,16 @@ class ReservoirValidator:
                         report["score"] -= 15
                     else:
                         report["checks"]["vertical_continuity"] = "PASS"
-            elif var_total > 1e-6 and len(gx) > 0:
-                ratio_x1 = float(gx[0] / var_total)
-                ratio_y1 = float(gy[0] / var_total) if len(gy) > 0 else ratio_x1
+                elif var_total <= 1e-6:
+                    report["metrics"]["variogram"] = {
+                        "z_lag1_ratio": 0.0,
+                        "x_lag1_ratio": 0.0,
+                        "y_lag1_ratio": 0.0,
+                        "vertical_continuity": "UNIFORM",
+                    }
+            elif len(gx) > 0:
+                ratio_x1 = float(gx[0] / var_total) if var_total > 1e-6 else 0.0
+                ratio_y1 = float(gy[0] / var_total) if (var_total > 1e-6 and len(gy) > 0) else ratio_x1
                 report["metrics"]["variogram"] = {
                     "z_lag1_ratio": None,
                     "x_lag1_ratio": round(ratio_x1, 3),
@@ -110,7 +117,11 @@ class ReservoirValidator:
         if poro is not None and permx is not None:
             p_flat = poro.flatten()
             log_k = np.log10(np.maximum(permx.flatten(), 1e-3))
-            corr = float(np.corrcoef(p_flat, log_k)[0, 1])
+            if float(np.std(p_flat)) > 1e-8 and float(np.std(log_k)) > 1e-8:
+                corr_val = float(np.corrcoef(p_flat, log_k)[0, 1])
+                corr = corr_val if np.isfinite(corr_val) else 0.0
+            else:
+                corr = 0.0
             report["metrics"]["petro_corr_r"] = round(corr, 3)
 
             if corr < 0.50:

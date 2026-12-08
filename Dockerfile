@@ -7,14 +7,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     FORWARDED_ALLOW_IPS="*"
 
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
-
-RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser \
-    && mkdir -p /app/output \
-    && chown -R appuser:appuser /app
+COPY --chown=appuser:appuser . .
+RUN mkdir -p /app/output && chown appuser:appuser /app/output
 
 USER appuser
 

@@ -6,9 +6,12 @@ and Peaceman well models, directly in Python without external binaries.
 """
 
 from typing import Dict, List, Optional, Tuple
+import inspect
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
+
+_CG_TOL_KW = "rtol" if "rtol" in inspect.signature(spla.cg).parameters else "tol"
 
 
 class ReservoirProxySimulator:
@@ -56,10 +59,6 @@ class ReservoirProxySimulator:
         self.mu_o = oil_viscosity
         self.sw_init = sw_initial
         self.sor = sor
-
-    def _index(self, k: int, j: int, i: int) -> int:
-        """Flattens 3D index (k, j, i) to 1D."""
-        return (k * self.ny + j) * self.nx + i
 
     def _relperm(self, sw: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Computes Brooks-Corey relative permeabilities, total mobility, and water fractional flow."""
@@ -122,8 +121,9 @@ class ReservoirProxySimulator:
             offset = 0 if w.get("zero_based") else 1
             wi = int(np.clip(w["i"] - offset, 0, nx - 1))
             wj = int(np.clip(w["j"] - offset, 0, ny - 1))
-            k1 = int(np.clip(w.get("k1", 1 - offset) - offset, 0, nz - 1))
-            k2 = int(np.clip(w.get("k2", nz - offset) - offset, 0, nz - 1))
+            k1_raw = int(np.clip(w.get("k1", 1 - offset) - offset, 0, nz - 1))
+            k2_raw = int(np.clip(w.get("k2", nz - offset) - offset, 0, nz - 1))
+            k1, k2 = min(k1_raw, k2_raw), max(k1_raw, k2_raw)
             ks = np.arange(k1, k2 + 1)
             kh = np.sqrt(kx_safe[ks, wj, wi] * ky_safe[ks, wj, wi])
             wi_factors = conv * 2.0 * np.pi * kh * self.dz / peaceman_denom
@@ -200,7 +200,14 @@ class ReservoirProxySimulator:
             vals = np.concatenate([-tx, -tx, -ty, -ty, -tz, -tz, diag])
 
             A = sp.csr_matrix((vals, (rows, cols)), shape=(self.n_cells, self.n_cells))
-            p = spla.spsolve(A, rhs).reshape((nz, ny, nx))
+            if self.n_cells > 4000:
+                m_inv = sp.diags(1.0 / np.maximum(diag, 1e-12), format="csr")
+                p_vec, info = spla.cg(A, rhs, x0=p.ravel(), M=m_inv, maxiter=500, **{_CG_TOL_KW: 1e-6})
+                if info != 0:
+                    p_vec = spla.spsolve(A, rhs)
+                p = p_vec.reshape((nz, ny, nx))
+            else:
+                p = spla.spsolve(A, rhs).reshape((nz, ny, nx))
 
             # Compute well flows from updated pressure field
             q_inj_cells = np.zeros((nz, ny, nx), dtype=np.float64)
@@ -253,7 +260,7 @@ class ReservoirProxySimulator:
             total_out[1:, :, :] += np.maximum(-flux_z, 0.0)
 
             max_cfl = float(np.max(total_out * dt / cell_pv))
-            n_sub = int(np.clip(np.ceil(max_cfl / 0.6), 1, 20))
+            n_sub = int(np.clip(np.ceil(max_cfl / 0.6), 1, 40))
             sub_dt = dt / n_sub
 
             for _ in range(n_sub):
