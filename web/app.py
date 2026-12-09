@@ -8,6 +8,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
 import csv
 from datetime import datetime
+import gc
 import io
 import json
 import logging
@@ -1562,6 +1563,7 @@ def upscale_uploaded_model(req: UpscaleUploadRequest, request: Request):
             raise HTTPException(status_code=500, detail="Ошибка при апскейлинге загруженной модели")
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
+            gc.collect()
 
 
 @app.post("/api/upscale-model")
@@ -1722,6 +1724,8 @@ def upscale_existing_model(req: UpscaleModelRequest, request: Request):
         except Exception as exc:
             logger.exception("Model upscaling failed: %s", exc)
             raise HTTPException(status_code=500, detail="Ошибка при выполнении апскейлинга модели")
+        finally:
+            gc.collect()
 
 
 @app.get("/api/export-upscaled-zip")
@@ -1973,6 +1977,7 @@ def _run_batch_task(
     finally:
         if staged_dir is not None:
             shutil.rmtree(staged_dir, ignore_errors=True)
+        gc.collect()
         with _generation_lock:
             generation_status["is_running"] = False
             generation_status["updated_at"] = time.monotonic()

@@ -187,7 +187,8 @@ class ReservoirProxySimulator:
         }
 
         prev_t = 0.0
-        for t_day in timesteps_days:
+        ilu_precond = None
+        for step_idx, t_day in enumerate(timesteps_days):
             dt = max(1.0, t_day - prev_t)
             prev_t = t_day
 
@@ -235,20 +236,50 @@ class ReservoirProxySimulator:
             vals = np.concatenate([-tx, -tx, -ty, -ty, -tz, -tz, diag])
 
             A = sp.csr_matrix((vals, (rows, cols)), shape=(self.n_cells, self.n_cells))
-            if self.n_cells > 4000:
+            if self.n_cells > 1500:
                 p_prev = p.ravel()
                 m_inv = sp.diags(1.0 / np.maximum(diag, 1e-12), format="csr")
-                p_vec, info = spla.cg(A, rhs, x0=p_prev, M=m_inv, maxiter=400, **{_CG_TOL_KW: 1e-4})
+                if ilu_precond is None or (step_idx % 6 == 0):
+                    try:
+                        ilu = spla.spilu(A.tocsc(), drop_tol=5e-4, fill_factor=6)
+                        ilu_precond = spla.LinearOperator(A.shape, ilu.solve)
+                    except RuntimeError:
+                        ilu_precond = None
+
+                precond = ilu_precond if ilu_precond is not None else m_inv
+                p_vec, info = spla.bicgstab(
+                    A, rhs, x0=p_prev, M=precond, maxiter=80, **{_BICG_TOL_KW: 1e-5}
+                )
                 rhs_norm = max(float(np.linalg.norm(rhs)), 1e-12)
                 rel_res = (
                     float(np.linalg.norm(A @ p_vec - rhs)) / rhs_norm
                     if np.isfinite(p_vec).all()
                     else float("inf")
                 )
-                if (info != 0 and rel_res > 5e-2) or not np.isfinite(p_vec).all():
-                    p_bi, _ = spla.bicgstab(A, rhs, x0=p_prev, M=m_inv, maxiter=300, **{_BICG_TOL_KW: 1e-4})
-                    if np.isfinite(p_bi).all():
-                        p_vec = p_bi
+
+                if info != 0 or not np.isfinite(p_vec).all() or rel_res > 5e-2:
+                    try:
+                        ilu = spla.spilu(A.tocsc(), drop_tol=5e-4, fill_factor=6)
+                        ilu_precond = spla.LinearOperator(A.shape, ilu.solve)
+                    except RuntimeError:
+                        ilu_precond = None
+                    precond = ilu_precond if ilu_precond is not None else m_inv
+                    p_vec, info = spla.bicgstab(
+                        A, rhs, x0=p_prev, M=precond, maxiter=80, **{_BICG_TOL_KW: 1e-5}
+                    )
+                    rel_res = (
+                        float(np.linalg.norm(A @ p_vec - rhs)) / rhs_norm
+                        if np.isfinite(p_vec).all()
+                        else float("inf")
+                    )
+
+                if not np.isfinite(p_vec).all() or rel_res > 5e-2:
+                    p_cg, _ = spla.cg(
+                        A, rhs, x0=p_prev, M=m_inv, maxiter=300, **{_CG_TOL_KW: 1e-4}
+                    )
+                    if np.isfinite(p_cg).all():
+                        p_vec = p_cg
+
                 if not np.isfinite(p_vec).all():
                     p_vec = p_prev
                 p_vec = np.clip(p_vec, 0.1, max(self.p_init, 100.0) * 4.0)
