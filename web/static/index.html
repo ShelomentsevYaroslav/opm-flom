@@ -12,7 +12,7 @@
     }
   </script>
   <link rel="stylesheet" href="vendor/fonts/pt-serif.css">
-  <link rel="stylesheet" href="style.css?v=10">
+  <link rel="stylesheet" href="style.css?v=11">
 </head>
 <body class="min-h-screen flex flex-col text-[13px] leading-relaxed antialiased" style="background: var(--background); color: var(--text-primary);">
 
@@ -275,6 +275,116 @@
               <option value="peripheral">Периметральная (6 нагн. + 4 доб.)</option>
             </select>
           </div>
+
+          <details id="details-structure" class="rounded border p-2" style="background: var(--surface); border-color: var(--border-subtle);">
+            <summary class="text-[11px] font-semibold cursor-pointer select-none" style="color: var(--text-primary);">
+              Структура кровли и ВНК (EQUIL)
+            </summary>
+            <div class="mt-2.5 flex flex-col gap-2">
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label for="input-top-depth" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Кровля TOPS, м</label>
+                  <input id="input-top-depth" type="number" min="200" max="5000" step="10" value="2400" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-owc-depth" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Контакт ВНК, м</label>
+                  <input id="input-owc-depth" type="number" min="200" max="6000" step="0.5" value="2409" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+              </div>
+              <div id="structure-zone-badge" class="px-2 py-1 rounded border text-[10px] font-mono" style="background: var(--badge-bg); border-color: var(--badge-border); color: var(--text-secondary);">
+                Кровля 2400 м · Подошва 2404 м · ВНК 2409 м (ЧНЗ)
+              </div>
+              <div>
+                <label for="input-structure-type" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Структурная поверхность кровли</label>
+                <select id="input-structure-type" class="w-full rounded px-2 py-1 text-xs border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                  <option value="flat" selected>Горизонтальный пласт</option>
+                  <option value="anticline">Купол / Антиклиналь</option>
+                  <option value="monocline">Моноклиналь (наклон)</option>
+                  <option value="syncline">Прогиб / Синклиналь</option>
+                </select>
+              </div>
+              <div>
+                <div class="flex justify-between text-[10px] mb-0.5">
+                  <label for="input-structure-amp" style="color: var(--text-secondary);">Амплитуда структуры</label>
+                  <span class="font-mono font-medium" style="color: var(--text-primary);" id="val-structure-amp">0 м</span>
+                </div>
+                <input id="input-structure-amp" type="range" min="0" max="80" step="2" value="0" class="w-full">
+              </div>
+            </div>
+          </details>
+
+          <details id="details-relperm" class="rounded border p-2" style="background: var(--surface); border-color: var(--border-subtle);">
+            <summary class="text-[11px] font-semibold cursor-pointer select-none" style="color: var(--text-primary);">
+              ОФП нефть–вода (Кори / LET)
+            </summary>
+            <div class="mt-2.5 flex flex-col gap-2">
+              <div>
+                <label for="input-relperm-model" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Модель ОФП (SWOF)</label>
+                <select id="input-relperm-model" class="w-full rounded px-2 py-1 text-xs border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                  <option value="corey" selected>Модель Кори (Corey)</option>
+                  <option value="let">Модель LET (гибкая)</option>
+                </select>
+              </div>
+              <div class="grid grid-cols-2 gap-1.5">
+                <div>
+                  <label for="input-swc" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Swc (связ. вода)</label>
+                  <input id="input-swc" type="number" min="0.02" max="0.45" step="0.02" value="0.20" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-sor" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Sor (ост. нефть)</label>
+                  <input id="input-sor" type="number" min="0.02" max="0.45" step="0.02" value="0.25" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-krw-max" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Krw max</label>
+                  <input id="input-krw-max" type="number" min="0.05" max="1.0" step="0.05" value="0.65" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-kro-max" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Kro max</label>
+                  <input id="input-kro-max" type="number" min="0.10" max="1.0" step="0.05" value="1.00" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+              </div>
+              <div id="relperm-corey-fields" class="grid grid-cols-2 gap-1.5">
+                <div>
+                  <label for="input-corey-nw" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Степень nw (вода)</label>
+                  <input id="input-corey-nw" type="number" min="0.5" max="6.0" step="0.2" value="2.0" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-corey-no" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Степень no (нефть)</label>
+                  <input id="input-corey-no" type="number" min="0.5" max="6.0" step="0.2" value="2.0" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+              </div>
+              <div id="relperm-let-fields" class="hidden grid grid-cols-3 gap-1">
+                <div>
+                  <label for="input-let-lw" class="block text-[10px]" style="color: var(--text-secondary);">Lw</label>
+                  <input id="input-let-lw" type="number" min="0.5" max="6.0" step="0.2" value="2.0" class="w-full rounded px-1.5 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-let-ew" class="block text-[10px]" style="color: var(--text-secondary);">Ew</label>
+                  <input id="input-let-ew" type="number" min="0.1" max="10.0" step="0.2" value="1.0" class="w-full rounded px-1.5 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-let-tw" class="block text-[10px]" style="color: var(--text-secondary);">Tw</label>
+                  <input id="input-let-tw" type="number" min="0.5" max="6.0" step="0.2" value="2.0" class="w-full rounded px-1.5 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-let-lo" class="block text-[10px]" style="color: var(--text-secondary);">Lo</label>
+                  <input id="input-let-lo" type="number" min="0.5" max="6.0" step="0.2" value="2.0" class="w-full rounded px-1.5 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-let-eo" class="block text-[10px]" style="color: var(--text-secondary);">Eo</label>
+                  <input id="input-let-eo" type="number" min="0.1" max="10.0" step="0.2" value="1.0" class="w-full rounded px-1.5 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-let-to" class="block text-[10px]" style="color: var(--text-secondary);">To</label>
+                  <input id="input-let-to" type="number" min="0.5" max="6.0" step="0.2" value="2.0" class="w-full rounded px-1.5 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+              </div>
+              <div id="relperm-warn" class="hidden text-[10px] font-medium" style="color: #dc2626;">
+                Сумма Swc + Sor не должна превышать 0.85!
+              </div>
+              <svg id="svg-relperm-preview" viewBox="0 0 240 130" class="w-full h-32 rounded border" style="background: var(--surface-panel); border-color: var(--border-subtle);"></svg>
+            </div>
+          </details>
         </div>
 
         <!-- SUBMODULE 2: Ready Eclipse Deck (EX1 or Uploaded ZIP) -->
@@ -385,11 +495,45 @@
 
           <div>
             <div class="flex justify-between text-[11px] mb-1">
-              <label for="input-corr" style="color: var(--text-secondary);">Корреляция PORO – lg(PERMX)</label>
+              <label for="input-corr" style="color: var(--text-secondary);">Корреляция Kп – Kпр (R)</label>
               <span class="font-mono font-medium" style="color: var(--text-primary);" id="val-corr">0.90</span>
             </div>
             <input id="input-corr" type="range" min="0.50" max="0.98" step="0.02" value="0.90" class="w-full">
           </div>
+
+          <details id="details-petro" class="rounded border p-2" style="background: var(--surface); border-color: var(--border-subtle);">
+            <summary class="text-[11px] font-semibold cursor-pointer select-none" style="color: var(--text-primary);">
+              Зависимость Kпр = f(Kп) и превью кривой
+            </summary>
+            <div class="mt-2.5 flex flex-col gap-2">
+              <div>
+                <label for="input-perm-law" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Вид зависимости</label>
+                <select id="input-perm-law" class="w-full rounded px-2 py-1 text-xs border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                  <option value="log10" selected>Логарифмическая: lg(K) = a·φ + b</option>
+                  <option value="power">Степенная: K = a · φ^b</option>
+                  <option value="exp">Экспоненциальная: K = a · exp(b·φ)</option>
+                </select>
+              </div>
+              <label class="flex items-center gap-1.5 text-[10px] cursor-pointer select-none" style="color: var(--text-secondary);">
+                <input id="input-perm-custom" type="checkbox">
+                <span>Задать свои коэффициенты a, b</span>
+              </label>
+              <div id="petro-coeff-grid" class="grid grid-cols-2 gap-1.5 opacity-60">
+                <div>
+                  <label for="input-perm-a" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Коэфф. a</label>
+                  <input id="input-perm-a" type="number" step="0.5" value="6.5" disabled class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="input-perm-b" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Коэфф. b</label>
+                  <input id="input-perm-b" type="number" step="0.1" value="0.95" disabled class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+              </div>
+              <div id="petro-formula-label" class="text-[10px] font-mono" style="color: var(--text-muted);">
+                lg(K) = 6.50·φ + 0.95 (авто по коллектору)
+              </div>
+              <svg id="svg-petro-preview" viewBox="0 0 240 130" class="w-full h-32 rounded border" style="background: var(--surface-panel); border-color: var(--border-subtle);"></svg>
+            </div>
+          </details>
 
           <div>
             <div class="flex justify-between text-[11px] mb-1">
@@ -760,7 +904,7 @@
         <section>
           <h4 class="font-semibold mb-1" style="color: var(--text-primary);">1. Два режима работы генератора</h4>
           <ul class="list-disc pl-5 flex flex-col gap-1">
-            <li><strong style="color: var(--text-primary);">Учебный конструктор:</strong> построение трёхмерной или однопластовой модели с нуля в физическом масштабе. Задаются площадь пласта и толщина в метрах, шаг сетки по горизонтали (25–200 м) и вертикали (однопластовая или 40 / 20 / 10 см), свойства нефти (вязкость, плотность, начальное давление) и типовая система расстановки скважин.</li>
+            <li><strong style="color: var(--text-primary);">Учебный конструктор:</strong> построение трёхмерной или однопластовой двухфазной (нефть–вода) модели в физическом масштабе. Настраиваются габариты и шаг сетки, структурная поверхность кровли (<span class="font-mono">TOPS</span>) и глубина ВНК (<span class="font-mono">EQUIL</span>), кривые ОФП (Кори / LET -> <span class="font-mono">PROPS/SWOF.INC</span>), вид петрофизической зависимости <span class="font-mono">Kпр = f(Kп)</span>, свойства нефти и схема скважин.</li>
             <li><strong style="color: var(--text-primary);">Готовая модель:</strong> генерация ансамбля на основе встроенных эталонов <span class="font-mono">EX1 (15×15×6)</span>, <span class="font-mono">SPE9 (24×25×15)</span>, <span class="font-mono">SPE10 Model 1 (100×1×20)</span> либо собственного загруженного <span class="font-mono">.ZIP</span>-архива с файлами Eclipse/tNavigator (<span class="font-mono">.DATA</span>, <span class="font-mono">.INC</span>, <span class="font-mono">.SCH</span>).</li>
           </ul>
         </section>
@@ -786,7 +930,7 @@
         <section>
           <h4 class="font-semibold mb-1" style="color: var(--text-primary);">4. Что скачивается по кнопкам</h4>
           <ul class="list-disc pl-5 flex flex-col gap-1">
-            <li><strong style="color: var(--text-primary);">Скачать модель (.ZIP):</strong> архив только текущей выбранной реализации (например, <span class="font-mono">SYNTH_001.DATA</span> и папка <span class="font-mono">LIBRARY_OF_MODULS</span>).</li>
+            <li><strong style="color: var(--text-primary);">Скачать модель (.ZIP):</strong> архив только текущей выбранной реализации (например, <span class="font-mono">SYNTH_001.DATA</span> и рассортированные по секциям папки <span class="font-mono">GRID/</span>, <span class="font-mono">PROPS/</span>, <span class="font-mono">SOLUTION/</span>, <span class="font-mono">SUMMARY/</span>, <span class="font-mono">SCHEDULE/</span>).</li>
             <li><strong style="color: var(--text-primary);">Скачать весь ансамбль (.ZIP):</strong> все сгенерированные модели, сводная таблица добычи <span class="font-mono">summary_production_curves.csv</span>, манифест и ML-набор <span class="font-mono">dataset_ml_features_targets.npz</span>.</li>
             <li><strong style="color: var(--text-primary);">Скачать этот файл:</strong> загрузка одного открытого в предпросмотре текстового файла.</li>
           </ul>
@@ -801,6 +945,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=13"></script>
+  <script src="app.js?v=14"></script>
 </body>
 </html>

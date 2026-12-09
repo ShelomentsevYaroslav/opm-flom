@@ -205,10 +205,12 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
 
             data_file = Path(tmp_builder) / "SYNTH_001" / "SYNTH_001.DATA"
             deck_txt = data_file.read_text(encoding="utf-8")
-            self.assertIn("PVDO.INC", deck_txt)
+            self.assertIn("PROPS/PVDO.INC", deck_txt)
+            self.assertIn("PROPS/SWOF.INC", deck_txt)
+            self.assertIn("SOLUTION/EQUIL.INC", deck_txt)
             self.assertNotIn("PVTO.INC", deck_txt)
 
-            sched_txt = (Path(tmp_builder) / "SYNTH_001" / "LIBRARY_OF_MODULS" / "SCHEDULE.SCH").read_text(encoding="utf-8")
+            sched_txt = (Path(tmp_builder) / "SYNTH_001" / "SCHEDULE" / "SCHEDULE.SCH").read_text(encoding="utf-8")
             self.assertIn("'G1'", sched_txt)
 
             parsed = parse_deck_simulation_params(data_file)
@@ -567,13 +569,13 @@ END
             res = gen.generate_ensemble(mode="deck", n_models=2, output_dir=out_dir, run_simulation=True)
             self.assertTrue(res["success"])
             _, synth_poro = DeckParser.parse_include_array(
-                out_dir / "SYNTH_001" / "LIBRARY_OF_MODULS" / "SYNTH_001_PORO.inc",
+                out_dir / "SYNTH_001" / "GRID" / "SYNTH_001_PORO.inc",
                 expected_size=300,
             )
             self.assertGreater(float(np.std(synth_poro)), 0.003)
             self.assertLess(float(np.std(synth_poro)), 0.06)
             _, synth_permx = DeckParser.parse_include_array(
-                out_dir / "SYNTH_001" / "LIBRARY_OF_MODULS" / "SYNTH_001_PERMX.inc",
+                out_dir / "SYNTH_001" / "GRID" / "SYNTH_001_PERMX.inc",
                 expected_size=300,
             )
             self.assertGreater(float(np.mean(synth_permx)), 100.0)
@@ -665,7 +667,7 @@ END
             res = gen.generate_ensemble(mode="deck", n_models=1, output_dir=out_dir, run_simulation=True)
             self.assertTrue(res["success"])
             out_data = (out_dir / "SYNTH_001" / "SYNTH_001.DATA").read_text(encoding="utf-8")
-            self.assertIn("LIBRARY_OF_MODULS/SYNTH_001_PORO.inc", out_data)
+            self.assertIn("GRID/SYNTH_001_PORO.inc", out_data)
             self.assertLess(out_data.index("SYNTH_001_PORO.inc"), out_data.index("\nEDIT\n"))
 
             # Verify upload endpoint handles EQUALS + COPY + GRAVITY + DXV ZIP cleanly
@@ -829,7 +831,7 @@ END
             self.assertTrue(gen_res["success"])
             out_data = (out_edge / "SYNTH_001" / "SYNTH_001.DATA").read_text(encoding="utf-8")
             self.assertIn("-- Comment with / and PERMX", out_data)
-            self.assertIn("LIBRARY_OF_MODULS/SYNTH_001_PERMX.inc", out_data)
+            self.assertIn("GRID/SYNTH_001_PERMX.inc", out_data)
             self.assertLess(out_data.index("SYNTH_001_PERMX.inc"), out_data.index("SOLUTION"))
             poro_inc_out = out_edge / "SYNTH_001" / "grid" / "nested_poro.inc"
             self.assertTrue(poro_inc_out.is_file())
@@ -1019,6 +1021,167 @@ class TestUpscaling(unittest.TestCase):
                         json={"mode": "deck", "deck_source": "upload", "upload_id": fake_uid, "n_models": 1},
                     )
                     self.assertEqual(gen_blocked.status_code, 400)
+
+
+class TestRelpermPetroStructure(unittest.TestCase):
+    def test_relperm_corey_let_endpoints_and_swof_monotonicity(self):
+        from engine.relperm import build_swof_table, evaluate_relperm, format_swof_inc, normalize_relperm_config
+
+        with self.assertRaises(ValueError):
+            normalize_relperm_config({"swc": 0.50, "sor": 0.45})
+
+        for model_name in ("corey", "let"):
+            cfg = normalize_relperm_config(
+                {
+                    "model": model_name,
+                    "swc": 0.18,
+                    "sor": 0.22,
+                    "krw_max": 0.72,
+                    "kro_max": 0.95,
+                    "lw": 2.4,
+                    "ew": 1.3,
+                    "tw": 1.8,
+                    "lo": 2.2,
+                    "eo": 0.9,
+                    "to": 2.5,
+                }
+            )
+            krw, kro = evaluate_relperm(np.array([0.18, 0.78, 1.0]), cfg)
+            self.assertAlmostEqual(float(krw[0]), 0.0, places=6)
+            self.assertAlmostEqual(float(kro[0]), 0.95, places=6)
+            self.assertAlmostEqual(float(krw[1]), 0.72, places=6)
+            self.assertAlmostEqual(float(kro[1]), 0.0, places=6)
+            self.assertAlmostEqual(float(krw[2]), 1.0, places=6)
+            self.assertAlmostEqual(float(kro[2]), 0.0, places=6)
+
+            rows = build_swof_table(cfg)
+            self.assertEqual(rows[-1][0], 1.0)
+            for i in range(1, len(rows)):
+                self.assertGreater(rows[i][0], rows[i - 1][0])
+                self.assertGreaterEqual(rows[i][1], rows[i - 1][1])
+                self.assertLessEqual(rows[i][2], rows[i - 1][2])
+                self.assertLessEqual(rows[i][3], rows[i - 1][3])
+
+            swof_txt = format_swof_inc(cfg)
+            self.assertIn("SWOF", swof_txt)
+            self.assertTrue(swof_txt.strip().endswith("/"))
+
+    def test_petrophysics_laws_and_impes_owc_large_grid(self):
+        rng = np.random.default_rng(13)
+        poro = np.clip(rng.normal(0.20, 0.03, size=(4, 8, 8)), 0.05, 0.35)
+        for law, a, b in (("log10", 6.0, 0.7), ("power", 12000.0, 2.8), ("exp", 1.2, 18.0)):
+            res = PetrophysicsEngine.cosimulate_properties(
+                poro, corr_factor=0.92, seed=21, perm_law=law, perm_a=a, perm_b=b
+            )
+            kx = res["PERMX"]
+            self.assertTrue(np.isfinite(kx).all())
+            self.assertGreater(float(kx.min()), 0.0)
+            curve_y = PetrophysicsEngine.evaluate_perm_curve(poro, perm_law=law, perm_a=a, perm_b=b)
+            corr = float(np.corrcoef(np.log10(curve_y.ravel()), np.log10(kx.ravel()))[0, 1])
+            self.assertGreater(corr, 0.80)
+
+        # LET vs Corey and shallow OWC -> high initial water cut
+        p5 = np.full((5, 8, 8), 0.22)
+        k5 = np.full((5, 8, 8), 150.0)
+        sim_corey = ReservoirProxySimulator(
+            dimens=(8, 8, 5), dx=50.0, dy=50.0, dz=4.0,
+            relperm_config={"model": "corey", "swc": 0.20, "sor": 0.25, "nw": 2.0, "no": 2.0},
+            top_depth=2400.0, owc_depth=2450.0,
+        )
+        sim_let = ReservoirProxySimulator(
+            dimens=(8, 8, 5), dx=50.0, dy=50.0, dz=4.0,
+            relperm_config={"model": "let", "swc": 0.20, "sor": 0.25, "lw": 1.2, "ew": 2.5, "tw": 1.5, "lo": 2.5, "eo": 0.7, "to": 1.8},
+            top_depth=2400.0, owc_depth=2450.0,
+        )
+        sim_wet = ReservoirProxySimulator(
+            dimens=(8, 8, 5), dx=50.0, dy=50.0, dz=4.0,
+            top_depth=2400.0, owc_depth=2408.0,
+        )
+        wells = generate_well_pattern(8, 8, 5, "five_spot", 250.0)
+        r_c = sim_corey.simulate(p5, k5, k5, k5 * 0.2, timesteps_days=[30.0, 90.0, 180.0], wells=wells)
+        r_l = sim_let.simulate(p5, k5, k5, k5 * 0.2, timesteps_days=[30.0, 90.0, 180.0], wells=wells)
+        r_w = sim_wet.simulate(p5, k5, k5, k5 * 0.2, timesteps_days=[30.0, 90.0], wells=wells)
+        self.assertFalse(np.allclose(r_c["field"]["FWCT"], r_l["field"]["FWCT"]))
+        self.assertGreater(r_w["field"]["FWCT"][0], 0.15)
+
+        # Large >4000 cell grid solves purely with iterative CG/BiCGSTAB path cleanly
+        p_big = np.full((6, 30, 30), 0.20)
+        k_big = np.full((6, 30, 30), 120.0)
+        sim_big = ReservoirProxySimulator(dimens=(30, 30, 6), dx=40.0, dy=40.0, dz=2.0)
+        r_big = sim_big.simulate(p_big, k_big, k_big, k_big * 0.2, timesteps_days=[30.0, 60.0], wells=generate_well_pattern(30, 30, 6, "five_spot", 250.0))
+        self.assertTrue(np.isfinite(r_big["field"]["FOPR"]).all())
+
+    def test_structure_sections_and_fastapi_integration(self):
+        from fastapi.testclient import TestClient
+        import web.app as webapp
+        from engine.deck_builder import build_top_surface
+
+        tops = build_top_surface(10, 10, top_depth=2400.0, structure_type="anticline", amplitude_m=24.0)
+        self.assertEqual(tops.shape, (10, 10))
+        self.assertAlmostEqual(float(tops.max() - tops.min()), 24.0, places=3)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_out = Path(tmpdir) / "output"
+            tmp_up = tmp_out / "_uploads"
+            with patch.object(webapp, "OUTPUT_DIR", tmp_out), \
+                 patch.object(webapp, "UPLOADS_DIR", tmp_up), \
+                 patch.object(webapp, "GENERATE_COOLDOWN_SEC", 0.0), \
+                 patch.object(webapp, "UPSCALE_COOLDOWN_SEC", 0.0):
+                webapp._rate_limit_last.clear()
+                with TestClient(webapp.app) as client:
+                    bad_rp = client.post("/api/generate", json={"mode": "builder", "swc": 0.45, "sor": 0.45})
+                    self.assertEqual(bad_rp.status_code, 400)
+
+                    gen = client.post(
+                        "/api/generate",
+                        json={
+                            "mode": "builder",
+                            "domain_x_m": 500.0,
+                            "domain_y_m": 500.0,
+                            "domain_z_m": 4.0,
+                            "dxy_m": 50.0,
+                            "dz_mode": "0.4",
+                            "top_depth_m": 2400.0,
+                            "owc_depth_m": 2418.0,
+                            "structure_type": "anticline",
+                            "structure_amplitude_m": 20.0,
+                            "relperm_model": "let",
+                            "swc": 0.20,
+                            "sor": 0.22,
+                            "let_lw": 2.2,
+                            "let_ew": 1.1,
+                            "let_tw": 1.9,
+                            "perm_law": "power",
+                            "perm_a": 14000.0,
+                            "perm_b": 2.9,
+                            "n_models": 1,
+                        },
+                    )
+                    self.assertEqual(gen.status_code, 200)
+                    eid = gen.json()["ensemble_id"]
+
+                    fl = client.get(f"/api/file-list?ensemble_id={eid}&model_id=SYNTH_001").json()
+                    rels = {item["rel_path"] for item in fl}
+                    self.assertIn("GRID/SYNTH_001_PORO.inc", rels)
+                    self.assertIn("GRID/SYNTH_001_TOPS.inc", rels)
+                    self.assertIn("PROPS/SWOF.INC", rels)
+                    self.assertIn("SOLUTION/EQUIL.INC", rels)
+                    self.assertIn("SCHEDULE/SCHEDULE.SCH", rels)
+                    self.assertFalse(any(r.startswith("LIBRARY_OF_MODULS/") for r in rels))
+
+                    equil_txt = client.get(
+                        f"/api/file-content?ensemble_id={eid}&model_id=SYNTH_001&rel_path=SOLUTION/EQUIL.INC"
+                    ).json()["content"]
+                    self.assertIn("2418.00", equil_txt)
+
+                    m3d = client.get(f"/api/model-3d?ensemble_id={eid}&model_id=SYNTH_001&property_name=PORO").json()
+                    self.assertTrue(m3d["has_structure"])
+                    self.assertEqual(m3d["structure"]["owc_depth_m"], 2418.0)
+                    self.assertGreater(max(m3d["z_m"]) - min(m3d["z_m"]), 15.0)
+
+                    qc = client.get(f"/api/qc-diagnostic?ensemble_id={eid}&model_id=SYNTH_001").json()
+                    self.assertEqual(qc["petro_curve"]["law"], "power")
+                    self.assertEqual(qc["relperm"]["model"], "let")
 
 
 if __name__ == "__main__":

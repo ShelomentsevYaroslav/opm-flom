@@ -37,8 +37,10 @@ const state = {
   isGenerating: false,
   isUpscaling: false,
   upscaleResult: null,
+  owcManualOverride: false,
   pollTimer: null,
   pollFailures: 0,
+  pollStartedAt: 0,
   systemInfo: null,
 };
 
@@ -207,6 +209,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindEvents();
   updateDeckSourceUI();
   updateGridCalculation();
+  updateStructureZoneBadge();
+  renderRelpermPreview();
+  renderPetroPreview();
   updateContextualToolbar();
   updateLayerLabel();
   await loadSystemInfo();
@@ -251,6 +256,8 @@ function applyTheme(dark) {
 
 function toggleTheme() {
   applyTheme(!isDarkTheme());
+  renderRelpermPreview();
+  renderPetroPreview();
   const workspace = document.getElementById('workspace-view');
   if (workspace && !workspace.classList.contains('hidden')) {
     refreshActiveTabView({ themeOnly: true });
@@ -514,9 +521,85 @@ function bindEvents() {
   });
   document.getElementById('input-corr').addEventListener('input', (e) => {
     document.getElementById('val-corr').textContent = parseFloat(e.target.value).toFixed(2);
+    renderPetroPreview();
   });
   document.getElementById('input-aniso').addEventListener('input', (e) => {
     document.getElementById('val-aniso').textContent = parseFloat(e.target.value).toFixed(2);
+  });
+
+  // Structure & OWC controls
+  const topIn = document.getElementById('input-top-depth');
+  const owcIn = document.getElementById('input-owc-depth');
+  const structTypeIn = document.getElementById('input-structure-type');
+  const structAmpIn = document.getElementById('input-structure-amp');
+  if (topIn) {
+    topIn.addEventListener('input', () => {
+      if (!state.owcManualOverride && owcIn) {
+        const g = getBuilderGridValues();
+        const t = parseFloat(topIn.value) || 2400;
+        const amp = parseFloat(structAmpIn?.value || '0') || 0;
+        owcIn.value = (t + g.domain_z_m + amp + 5).toFixed(1).replace(/\.0$/, '');
+      }
+      updateStructureZoneBadge();
+    });
+  }
+  if (owcIn) {
+    owcIn.addEventListener('input', () => {
+      state.owcManualOverride = true;
+      updateStructureZoneBadge();
+    });
+  }
+  if (structTypeIn) structTypeIn.addEventListener('change', updateStructureZoneBadge);
+  if (structAmpIn) {
+    structAmpIn.addEventListener('input', () => {
+      const lbl = document.getElementById('val-structure-amp');
+      if (lbl) lbl.textContent = `${structAmpIn.value} м`;
+      if (!state.owcManualOverride && topIn && owcIn) {
+        const g = getBuilderGridValues();
+        const t = parseFloat(topIn.value) || 2400;
+        const amp = parseFloat(structAmpIn.value) || 0;
+        owcIn.value = (t + g.domain_z_m + amp + 5).toFixed(1).replace(/\.0$/, '');
+      }
+      updateStructureZoneBadge();
+    });
+  }
+
+  // Relperm (Corey / LET) controls
+  [
+    'input-relperm-model', 'input-swc', 'input-sor', 'input-krw-max', 'input-kro-max',
+    'input-corey-nw', 'input-corey-no', 'input-let-lw', 'input-let-ew', 'input-let-tw',
+    'input-let-lo', 'input-let-eo', 'input-let-to',
+  ].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('input', renderRelpermPreview);
+    el.addEventListener('change', renderRelpermPreview);
+  });
+
+  // Petrophysics K(phi) law controls
+  const permLawEl = document.getElementById('input-perm-law');
+  const permCustomEl = document.getElementById('input-perm-custom');
+  const permAEl = document.getElementById('input-perm-a');
+  const permBEl = document.getElementById('input-perm-b');
+  if (permLawEl) {
+    permLawEl.addEventListener('change', () => {
+      const law = permLawEl.value;
+      const defaults = { log10: [6.5, 0.95], power: [15000, 3.0], exp: [1.5, 20.0] }[law] || [6.5, 0.95];
+      if (permAEl) permAEl.value = defaults[0];
+      if (permBEl) permBEl.value = defaults[1];
+      if (permCustomEl && law !== 'log10') permCustomEl.checked = true;
+      syncPetroInputsEnabled();
+      renderPetroPreview();
+    });
+  }
+  if (permCustomEl) {
+    permCustomEl.addEventListener('change', () => {
+      syncPetroInputsEnabled();
+      renderPetroPreview();
+    });
+  }
+  [permAEl, permBEl].forEach((el) => {
+    if (el) el.addEventListener('input', renderPetroPreview);
   });
 
   document.getElementById('preset-selector').addEventListener('change', (e) => {
@@ -546,6 +629,7 @@ function bindEvents() {
     document.getElementById('val-perturb').textContent = `${document.getElementById('input-perturb').value}%`;
     document.getElementById('val-aniso').textContent = parseFloat(document.getElementById('input-aniso').value).toFixed(2);
     updateGridCalculation();
+    renderPetroPreview();
   });
 
   ['upscale-fx', 'upscale-fy', 'upscale-fz', 'upscale-method'].forEach((id) => {
@@ -759,6 +843,7 @@ function updateGridCalculation() {
       genBtn.disabled = overLimit;
       genBtn.style.opacity = overLimit ? '0.5' : '1';
     }
+    updateStructureZoneBadge();
   } else {
     const isUpload = state.deckSource === 'upload';
     const isSingleUpload =
@@ -774,6 +859,209 @@ function updateGridCalculation() {
       genBtn.style.opacity = blockedByUpscale ? '0.5' : '1';
     }
   }
+}
+
+function updateStructureZoneBadge() {
+  const badge = document.getElementById('structure-zone-badge');
+  const topEl = document.getElementById('input-top-depth');
+  const owcEl = document.getElementById('input-owc-depth');
+  const stEl = document.getElementById('input-structure-type');
+  const ampEl = document.getElementById('input-structure-amp');
+  if (!badge || !topEl || !owcEl) return;
+
+  const g = getBuilderGridValues();
+  const topD = parseFloat(topEl.value) || 2400;
+  const stType = stEl ? stEl.value : 'flat';
+  const amp = stType === 'flat' ? 0 : (parseFloat(ampEl?.value || '0') || 0);
+  if (ampEl && stEl) ampEl.disabled = stType === 'flat';
+  const maxTop = topD + amp;
+  const botMax = maxTop + g.domain_z_m;
+  if (!state.owcManualOverride) {
+    owcEl.value = (botMax + 5).toFixed(1).replace(/\.0$/, '');
+  }
+  const owcD = parseFloat(owcEl.value);
+  let zoneText = 'ЧНЗ (чисто нефтяная)';
+  if (Number.isFinite(owcD)) {
+    if (owcD <= topD) zoneText = 'Ниже ВНК (водоносная)';
+    else if (owcD < botMax) zoneText = 'ВНЗ (нефть + подошвенная вода)';
+  }
+  badge.textContent = `Кровля ${topD.toFixed(0)} м · Подошва до ${botMax.toFixed(1)} м · ВНК ${Number.isFinite(owcD) ? owcD.toFixed(1) : '-'} м (${zoneText})`;
+}
+
+function getRelpermConfigFromUI() {
+  const model = document.getElementById('input-relperm-model')?.value || 'corey';
+  const swc = clampFloat(document.getElementById('input-swc')?.value, 0.02, 0.45, 0.20);
+  const sor = clampFloat(document.getElementById('input-sor')?.value, 0.02, 0.45, 0.25);
+  const krw_max = clampFloat(document.getElementById('input-krw-max')?.value, 0.05, 1.0, 0.65);
+  const kro_max = clampFloat(document.getElementById('input-kro-max')?.value, 0.10, 1.0, 1.00);
+  const nw = clampFloat(document.getElementById('input-corey-nw')?.value, 0.5, 6.0, 2.0);
+  const no = clampFloat(document.getElementById('input-corey-no')?.value, 0.5, 6.0, 2.0);
+  const lw = clampFloat(document.getElementById('input-let-lw')?.value, 0.5, 6.0, 2.0);
+  const ew = clampFloat(document.getElementById('input-let-ew')?.value, 0.1, 10.0, 1.0);
+  const tw = clampFloat(document.getElementById('input-let-tw')?.value, 0.5, 6.0, 2.0);
+  const lo = clampFloat(document.getElementById('input-let-lo')?.value, 0.5, 6.0, 2.0);
+  const eo = clampFloat(document.getElementById('input-let-eo')?.value, 0.1, 10.0, 1.0);
+  const to = clampFloat(document.getElementById('input-let-to')?.value, 0.5, 6.0, 2.0);
+  return { model, swc, sor, krw_max, kro_max, nw, no, lw, ew, tw, lo, eo, to };
+}
+
+function renderRelpermPreview() {
+  const svg = document.getElementById('svg-relperm-preview');
+  if (!svg) return;
+  const c = getRelpermConfigFromUI();
+  const coreyBox = document.getElementById('relperm-corey-fields');
+  const letBox = document.getElementById('relperm-let-fields');
+  if (coreyBox) coreyBox.classList.toggle('hidden', c.model !== 'corey');
+  if (letBox) letBox.classList.toggle('hidden', c.model !== 'let');
+
+  const invalid = (c.swc + c.sor) > 0.85 + 1e-6;
+  const warnEl = document.getElementById('relperm-warn');
+  if (warnEl) warnEl.classList.toggle('hidden', !invalid);
+
+  const dark = isDarkTheme();
+  const gridCol = dark ? '#27272a' : '#e4e4e7';
+  const txtCol = dark ? '#a1a1aa' : '#52525b';
+  const W = 240, H = 130, pL = 28, pR = 10, pT = 14, pB = 22;
+  const pw = W - pL - pR, ph = H - pT - pB;
+  const sx = (sw) => pL + sw * pw;
+  const sy = (k) => pT + (1 - Math.max(0, Math.min(1, k))) * ph;
+
+  const span = Math.max(0.05, 1.0 - c.swc - c.sor);
+  const ptsW = [];
+  const ptsO = [];
+  const nPts = 28;
+  for (let i = 0; i <= nPts; i++) {
+    const sw = c.swc + (i / nPts) * span;
+    const swn = i / nPts;
+    let krw = 0;
+    let kro = 0;
+    if (c.model === 'corey') {
+      krw = c.krw_max * Math.pow(swn, c.nw);
+      kro = c.kro_max * Math.pow(1 - swn, c.no);
+    } else {
+      const swLw = Math.pow(swn, c.lw);
+      const owTw = Math.pow(1 - swn, c.tw);
+      krw = swn <= 0 ? 0 : swn >= 1 ? c.krw_max : c.krw_max * (swLw / Math.max(swLw + c.ew * owTw, 1e-12));
+      const owLo = Math.pow(1 - swn, c.lo);
+      const swTo = Math.pow(swn, c.to);
+      kro = swn >= 1 ? 0 : swn <= 0 ? c.kro_max : c.kro_max * (owLo / Math.max(owLo + c.eo * swTo, 1e-12));
+    }
+    ptsW.push(`${sx(sw).toFixed(1)},${sy(krw).toFixed(1)}`);
+    ptsO.push(`${sx(sw).toFixed(1)},${sy(kro).toFixed(1)}`);
+  }
+
+  svg.innerHTML = `
+    <line x1="${pL}" y1="${pT}" x2="${pL}" y2="${H - pB}" stroke="${gridCol}" stroke-width="1"/>
+    <line x1="${pL}" y1="${H - pB}" x2="${W - pR}" y2="${H - pB}" stroke="${gridCol}" stroke-width="1"/>
+    <line x1="${pL}" y1="${sy(0.5)}" x2="${W - pR}" y2="${sy(0.5)}" stroke="${gridCol}" stroke-width="0.6" stroke-dasharray="2,2"/>
+    <polyline fill="none" stroke="#2563eb" stroke-width="2" points="${ptsW.join(' ')}"/>
+    <polyline fill="none" stroke="#ea580c" stroke-width="2" points="${ptsO.join(' ')}"/>
+    <text x="${pL + 2}" y="${pT + 8}" fill="#ea580c" font-size="9" font-family="monospace">Kro (${c.kro_max.toFixed(2)})</text>
+    <text x="${W - pR - 58}" y="${pT + 8}" fill="#2563eb" font-size="9" font-family="monospace">Krw (${c.krw_max.toFixed(2)})</text>
+    <text x="${sx(c.swc)}" y="${H - 6}" fill="${txtCol}" font-size="8" font-family="monospace" text-anchor="middle">${c.swc.toFixed(2)}</text>
+    <text x="${sx(1 - c.sor)}" y="${H - 6}" fill="${txtCol}" font-size="8" font-family="monospace" text-anchor="middle">${(1 - c.sor).toFixed(2)}</text>
+    <text x="${(pL + W - pR) / 2}" y="${H - 6}" fill="${txtCol}" font-size="8" text-anchor="middle">Sw</text>
+  `;
+}
+
+function syncPetroInputsEnabled() {
+  const custom = Boolean(document.getElementById('input-perm-custom')?.checked);
+  const grid = document.getElementById('petro-coeff-grid');
+  const aEl = document.getElementById('input-perm-a');
+  const bEl = document.getElementById('input-perm-b');
+  if (grid) grid.classList.toggle('opacity-60', !custom);
+  if (aEl) aEl.disabled = !custom;
+  if (bEl) bEl.disabled = !custom;
+}
+
+function getPetroEffectiveParams() {
+  const law = document.getElementById('input-perm-law')?.value || 'log10';
+  const custom = Boolean(document.getElementById('input-perm-custom')?.checked);
+  const preset = document.getElementById('preset-selector')?.value || 'balanced';
+  const presetMap = {
+    balanced: [6.5, Math.log10(240) - 6.5 * 0.22],
+    layered: [6.5, Math.log10(160) - 6.5 * 0.20],
+    channel: [6.5, Math.log10(380) - 6.5 * 0.24],
+    uniform: [6.5, Math.log10(200) - 6.5 * 0.21],
+  };
+  let a, b;
+  if (custom) {
+    const def = { log10: [6.5, 0.95], power: [15000, 3.0], exp: [1.5, 20.0] }[law];
+    a = parseFloat(document.getElementById('input-perm-a')?.value);
+    b = parseFloat(document.getElementById('input-perm-b')?.value);
+    if (!Number.isFinite(a)) a = def[0];
+    if (!Number.isFinite(b)) b = def[1];
+  } else {
+    [a, b] = presetMap[preset] || [6.5, 0.95];
+    const aEl = document.getElementById('input-perm-a');
+    const bEl = document.getElementById('input-perm-b');
+    if (aEl && law === 'log10') aEl.value = a.toFixed(2);
+    if (bEl && law === 'log10') bEl.value = b.toFixed(2);
+  }
+  return { law, custom, a, b };
+}
+
+function renderPetroPreview() {
+  const svg = document.getElementById('svg-petro-preview');
+  const lbl = document.getElementById('petro-formula-label');
+  if (!svg) return;
+  const p = getPetroEffectiveParams();
+  const rVal = clampFloat(document.getElementById('input-corr')?.value, 0.50, 0.98, 0.90);
+  if (lbl) {
+    const autoTxt = p.custom ? 'пользовательские' : 'авто по коллектору';
+    if (p.law === 'log10') lbl.textContent = `lg(K) = ${p.a.toFixed(2)}·φ + ${p.b.toFixed(2)} (${autoTxt})`;
+    else if (p.law === 'power') lbl.textContent = `K = ${p.a.toFixed(1)} · φ^${p.b.toFixed(2)}`;
+    else lbl.textContent = `K = ${p.a.toFixed(2)} · exp(${p.b.toFixed(1)}·φ)`;
+  }
+
+  const evalLogK = (phi) => {
+    let k = 100;
+    if (p.law === 'log10') k = Math.pow(10, Math.max(-3, Math.min(5, p.a * phi + p.b)));
+    else if (p.law === 'power') k = Math.max(1e-6, p.a) * Math.pow(phi, Math.max(0.1, Math.min(10, p.b)));
+    else k = Math.max(1e-6, p.a) * Math.exp(Math.max(-10, Math.min(13, p.b * phi)));
+    k = Math.max(0.01, Math.min(10000, k));
+    return Math.log10(k);
+  };
+
+  const phis = [];
+  const logKs = [];
+  for (let i = 0; i <= 24; i++) {
+    const phi = 0.08 + (i / 24) * 0.24;
+    phis.push(phi);
+    logKs.push(evalLogK(phi));
+  }
+  const sigSignal = Math.max(0.15, (Math.max(...logKs) - Math.min(...logKs)) / 3.5);
+  const spread = sigSignal * Math.sqrt(Math.max(0.01, 1 - rVal * rVal)) / Math.max(0.1, rVal);
+  const minLK = Math.max(-2, Math.min(...logKs) - spread - 0.3);
+  const maxLK = Math.min(4.2, Math.max(...logKs) + spread + 0.3);
+  const lkSpan = Math.max(0.5, maxLK - minLK);
+
+  const dark = isDarkTheme();
+  const gridCol = dark ? '#27272a' : '#e4e4e7';
+  const txtCol = dark ? '#a1a1aa' : '#52525b';
+  const W = 240, H = 130, pL = 32, pR = 10, pT = 12, pB = 22;
+  const pw = W - pL - pR, ph = H - pT - pB;
+  const sx = (phi) => pL + ((phi - 0.08) / 0.24) * pw;
+  const sy = (lk) => pT + (1 - Math.max(0, Math.min(1, (lk - minLK) / lkSpan))) * ph;
+
+  const meanPts = phis.map((phi, i) => `${sx(phi).toFixed(1)},${sy(logKs[i]).toFixed(1)}`);
+  const upperPts = phis.map((phi, i) => `${sx(phi).toFixed(1)},${sy(logKs[i] + spread).toFixed(1)}`);
+  const lowerPts = phis.slice().reverse().map((phi, idx) => {
+    const i = phis.length - 1 - idx;
+    return `${sx(phi).toFixed(1)},${sy(logKs[i] - spread).toFixed(1)}`;
+  });
+
+  svg.innerHTML = `
+    <line x1="${pL}" y1="${pT}" x2="${pL}" y2="${H - pB}" stroke="${gridCol}" stroke-width="1"/>
+    <line x1="${pL}" y1="${H - pB}" x2="${W - pR}" y2="${H - pB}" stroke="${gridCol}" stroke-width="1"/>
+    <polygon fill="#2563eb" fill-opacity="0.16" points="${upperPts.concat(lowerPts).join(' ')}"/>
+    <polyline fill="none" stroke="#2563eb" stroke-width="2" points="${meanPts.join(' ')}"/>
+    <text x="${pL + 3}" y="${pT + 8}" fill="${txtCol}" font-size="8" font-family="monospace">K≈${Math.pow(10, maxLK).toFixed(0)}мД</text>
+    <text x="${pL + 3}" y="${H - pB - 3}" fill="${txtCol}" font-size="8" font-family="monospace">${Math.pow(10, minLK).toFixed(1)}мД</text>
+    <text x="${pL}" y="${H - 6}" fill="${txtCol}" font-size="8" font-family="monospace">0.08</text>
+    <text x="${W - pR - 20}" y="${H - 6}" fill="${txtCol}" font-size="8" font-family="monospace">0.32</text>
+    <text x="${(pL + W - pR) / 2}" y="${H - 6}" fill="${txtCol}" font-size="8" text-anchor="middle">Пористость φ</text>
+  `;
 }
 
 async function handleZipUpload(event) {
@@ -1197,6 +1485,9 @@ async function render3DMesh() {
     const dz = synthData.dz || 5;
     const [minVal, maxVal] = safeMinMax(synthData.values);
     const wells = synthData.wells || [];
+    const wellTops = Array.isArray(synthData.well_tops) ? synthData.well_tops : [];
+    const hasZm = Array.isArray(synthData.z_m) && synthData.z_m.length === synthData.z.length;
+    const zVals = hasZm ? synthData.z_m : synthData.z.map((zi) => (zi + 0.5) * dz);
     const activeK0 = Math.min(Math.max(0, state.layerK - 1), Math.max(0, synthData.nz - 1));
 
     const layerSuffix = synthData.nz > 1 ? ` | Слой ${activeK0 + 1}/${synthData.nz}` : '';
@@ -1210,7 +1501,7 @@ async function render3DMesh() {
         name: prop,
         x: synthData.x.map((xi) => (xi + 0.5) * dx),
         y: synthData.y.map((yi) => (yi + 0.5) * dy),
-        z: synthData.z.map((zi) => (zi + 0.5) * dz),
+        z: zVals,
         marker: {
           size: synthData.nz === 1 ? 6 : synthData.z.map((zi) => (zi === activeK0 ? 6 : 3.5)),
           color: synthData.values,
@@ -1229,9 +1520,40 @@ async function render3DMesh() {
       },
     ];
 
+    const struct = synthData.structure || {};
+    if (struct.owc_depth_m != null && zVals.length > 0) {
+      const [zMin, zMax] = safeMinMax(zVals);
+      const owcZ = Number(struct.owc_depth_m);
+      if (Number.isFinite(owcZ) && owcZ >= zMin - 30 && owcZ <= zMax + 40) {
+        traces.push({
+          type: 'surface',
+          name: `ВНК (${owcZ.toFixed(1)} м)`,
+          x: [0, synthData.nx * dx],
+          y: [0, synthData.ny * dy],
+          z: [[owcZ, owcZ], [owcZ, owcZ]],
+          showscale: false,
+          opacity: 0.35,
+          colorscale: [[0, '#0284c7'], [1, '#0284c7']],
+          hovertemplate: `Контакт ВНК: ${owcZ.toFixed(1)} м<extra></extra>`,
+        });
+      }
+    }
+
     if (wells.length > 0) {
-      const inj = wells.filter((w) => w.type === 'INJ');
-      const prod = wells.filter((w) => w.type !== 'INJ');
+      const inj = [];
+      const injZ = [];
+      const prod = [];
+      const prodZ = [];
+      wells.forEach((w, idx) => {
+        const wZ = (hasZm && wellTops[idx] != null ? wellTops[idx] : 0) - Math.max(0.4, dz * 0.4);
+        if (w.type === 'INJ') {
+          inj.push(w);
+          injZ.push(wZ);
+        } else {
+          prod.push(w);
+          prodZ.push(wZ);
+        }
+      });
       if (inj.length > 0) {
         traces.push({
           type: 'scatter3d',
@@ -1239,7 +1561,7 @@ async function render3DMesh() {
           name: 'Нагнетательные',
           x: inj.map((w) => (w.i + 0.5) * dx),
           y: inj.map((w) => (w.j + 0.5) * dy),
-          z: inj.map(() => 0),
+          z: injZ,
           text: inj.map((w) => w.name),
           textposition: 'top center',
           textfont: { size: 10, color: '#2563eb' },
@@ -1253,7 +1575,7 @@ async function render3DMesh() {
           name: 'Добывающие',
           x: prod.map((w) => (w.i + 0.5) * dx),
           y: prod.map((w) => (w.j + 0.5) * dy),
-          z: prod.map(() => 0),
+          z: prodZ,
           text: prod.map((w) => w.name),
           textposition: 'top center',
           textfont: { size: 10, color: '#dc2626' },
@@ -1262,7 +1584,7 @@ async function render3DMesh() {
       }
     }
 
-    const zAspect = synthData.nz === 1 ? 0.28 : 0.6;
+    const zAspect = synthData.nz === 1 && !(synthData.has_structure && struct.type && struct.type !== 'flat') ? 0.28 : 0.6;
     const yAspect = synthData.ny === 1 ? 0.18 : 1.25;
     Plotly.newPlot('plot-synth-3d', traces, {
       paper_bgcolor: themeColors.paper,
@@ -1274,7 +1596,7 @@ async function render3DMesh() {
         aspectratio: { x: 1.25, y: yAspect, z: zAspect },
         xaxis: { title: { text: 'X (м)', font: { color: themeColors.muted, size: 10 } }, gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
         yaxis: { title: { text: 'Y (м)', font: { color: themeColors.muted, size: 10 } }, gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
-        zaxis: { title: { text: 'Глубина (м)', font: { color: themeColors.muted, size: 10 } }, autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
+        zaxis: { title: { text: hasZm ? 'Глубина TVD (м)' : 'Глубина (м)', font: { color: themeColors.muted, size: 10 } }, autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
       },
     }, { responsive: true, displayModeBar: false });
   } catch (err) {
@@ -1558,6 +1880,15 @@ async function renderQcDiagnostic() {
         mode: 'markers',
         name: state.activeModel,
         marker: { color: '#2563eb', size: 5.5, opacity: 0.72 },
+      });
+    }
+    if (data.petro_curve && Array.isArray(data.petro_curve.poro) && data.petro_curve.poro.length) {
+      crossTraces.push({
+        x: data.petro_curve.poro,
+        y: data.petro_curve.permx,
+        mode: 'lines',
+        name: data.petro_curve.label || 'Теор. кривая K(φ)',
+        line: { color: '#ea580c', width: 2 },
       });
     }
 
@@ -2044,6 +2375,9 @@ function clampFloat(val, min, max, fallback) {
 async function startBatchGeneration() {
   if (state.isGenerating) return;
 
+  const rp = getRelpermConfigFromUI();
+  const petro = getPetroEffectiveParams();
+
   const payload = {
     mode: state.mode,
     n_models: parseInt(document.getElementById('input-n-models').value, 10),
@@ -2054,10 +2388,40 @@ async function startBatchGeneration() {
     perturbation_fraction: parseFloat(document.getElementById('input-perturb').value) / 100.0,
     corr_factor: parseFloat(document.getElementById('input-corr').value),
     aniso_z: parseFloat(document.getElementById('input-aniso').value),
+    relperm_model: rp.model,
+    swc: rp.swc,
+    sor: rp.sor,
+    krw_max: rp.krw_max,
+    kro_max: rp.kro_max,
+    corey_nw: rp.nw,
+    corey_no: rp.no,
+    let_lw: rp.lw,
+    let_ew: rp.ew,
+    let_tw: rp.tw,
+    let_lo: rp.lo,
+    let_eo: rp.eo,
+    let_to: rp.to,
+    perm_law: petro.law,
     sim_engine: 'proxy',
     run_simulation: true,
     base_seed: Math.floor(Math.random() * 10000) + 1,
   };
+  if (petro.custom || petro.law !== 'log10') {
+    payload.perm_a = petro.a;
+    payload.perm_b = petro.b;
+  }
+
+  if ((rp.swc + rp.sor) > 0.85 + 1e-6) {
+    const progContainer = document.getElementById('gen-progress-container');
+    const progBar = document.getElementById('gen-progress-bar');
+    const progText = document.getElementById('gen-progress-text');
+    progContainer.classList.remove('hidden');
+    progBar.style.background = '#dc2626';
+    progBar.style.width = '100%';
+    progText.style.color = '#dc2626';
+    progText.textContent = 'Ошибка ОФП: сумма Swc + Sor не должна превышать 0.85.';
+    return;
+  }
 
   if (state.mode === 'builder') {
     const g = getBuilderGridValues();
@@ -2074,6 +2438,11 @@ async function startBatchGeneration() {
     densInput.value = oilDens;
     pressInput.value = initPress;
 
+    const topDepth = clampFloat(document.getElementById('input-top-depth')?.value, 200, 5000, 2400);
+    const owcVal = parseFloat(document.getElementById('input-owc-depth')?.value);
+    const stType = document.getElementById('input-structure-type')?.value || 'flat';
+    const stAmp = stType === 'flat' ? 0 : clampFloat(document.getElementById('input-structure-amp')?.value, 0, 150, 0);
+
     payload.domain_x_m = g.domain_x_m;
     payload.domain_y_m = g.domain_y_m;
     payload.domain_z_m = g.domain_z_m;
@@ -2084,6 +2453,10 @@ async function startBatchGeneration() {
     payload.oil_density = oilDens;
     payload.initial_pressure = initPress;
     payload.well_pattern = document.getElementById('builder-well-pattern').value;
+    payload.top_depth_m = topDepth;
+    if (Number.isFinite(owcVal)) payload.owc_depth_m = clampFloat(owcVal, 200, 6000, topDepth + g.domain_z_m + 5);
+    payload.structure_type = stType;
+    payload.structure_amplitude_m = stAmp;
   } else {
     payload.deck_source = state.deckSource;
     if (state.deckSource === 'upload') {
@@ -2099,6 +2472,7 @@ async function startBatchGeneration() {
 
   state.isGenerating = true;
   state.pollFailures = 0;
+  state.pollStartedAt = Date.now();
   const btn = document.getElementById('btn-generate');
   btn.disabled = true;
   btn.textContent = 'Генерация...';
@@ -2145,6 +2519,14 @@ async function pollGenerationStatus(expectedEnsembleId) {
   const progText = document.getElementById('gen-progress-text');
 
   try {
+    if ((Date.now() - (state.pollStartedAt || Date.now())) > 300000) {
+      state.pollTimer = null;
+      progBar.style.background = '#dc2626';
+      progText.style.color = '#dc2626';
+      progText.textContent = 'Превышено время ожидания расчёта (5 мин). Уменьшите сетку или число моделей.';
+      resetGenerateBtn();
+      return;
+    }
     const st = await fetchJson('api/generation-status');
     state.pollFailures = 0;
     const pct = st.total_steps > 0 ? Math.round((st.current_step / st.total_steps) * 100) : 0;
@@ -2167,6 +2549,10 @@ async function pollGenerationStatus(expectedEnsembleId) {
       setTimeout(() => {
         progContainer.classList.add('hidden');
       }, 1200);
+    } else if (st.message === 'Idle') {
+      progBar.style.background = '#dc2626';
+      progText.style.color = '#dc2626';
+      progText.textContent = 'Сервер перезапустился во время расчёта (ограничение CPU/памяти). Уменьшите размер сетки или число моделей.';
     } else {
       progBar.style.background = '#dc2626';
       progText.style.color = '#dc2626';

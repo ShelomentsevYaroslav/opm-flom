@@ -31,9 +31,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import numpy as np
 
-from engine.deck_builder import MAX_WEB_CELLS, compute_builder_grid, parse_deck_simulation_params, write_cartesian_deck
+from engine.deck_builder import (
+    MAX_WEB_CELLS,
+    build_top_surface,
+    compute_builder_grid,
+    parse_deck_simulation_params,
+    write_cartesian_deck,
+)
 from engine.deck_io import DeckParser
 from engine.geostats import GeostatisticalEngine
+from engine.petrophysics import PetrophysicsEngine
 from engine.proxy_flow import ReservoirProxySimulator
 from engine.upscaling import (
     MAX_UPSCALE_UPLOAD_CELLS,
@@ -209,6 +216,7 @@ def _load_model_property(
         raise HTTPException(status_code=404, detail="Model folder not found")
 
     candidates = [
+        _safe_path(model_dir, "GRID", f"{model_id}_{prop}.inc"),
         _safe_path(model_dir, "LIBRARY_OF_MODULS", f"{model_id}_{prop}.inc"),
         _safe_path(model_dir, "LIBRARY_OF_MODULS", f"EX1_{prop}.inc"),
     ]
@@ -231,6 +239,42 @@ def _load_model_property(
             raise HTTPException(status_code=422, detail="Invalid or corrupted model deck")
 
     raise HTTPException(status_code=404, detail=f"Property {prop} not found for {model_id}")
+
+
+def _load_model_tops(ens_dir: Path, model_id: str, manifest: Dict) -> Optional[np.ndarray]:
+    """Load structural top surface (Ny, Nx) from GRID/{model_id}_TOPS.inc or manifest metadata."""
+    _validate_id(model_id, "model_id")
+    nx, ny, _ = _parse_manifest_dimens(manifest)
+    model_dir = _safe_path(ens_dir, model_id)
+    tops_inc = _safe_path(model_dir, "GRID", f"{model_id}_TOPS.inc")
+    if tops_inc.is_file() and not tops_inc.is_symlink():
+        try:
+            _, arr = DeckParser.parse_include_array(tops_inc, expected_size=nx * ny)
+            return arr.reshape((ny, nx))
+        except (ValueError, OSError):
+            pass
+    struct = manifest.get("structure") or {}
+    t_depth = struct.get("top_depth_m")
+    if t_depth is not None:
+        return build_top_surface(
+            nx,
+            ny,
+            top_depth=float(t_depth),
+            structure_type=str(struct.get("type", "flat")),
+            amplitude_m=float(struct.get("amplitude_m", 0.0)),
+        )
+    return None
+
+
+def _coarsen_tops_2d(tops_2d: Optional[np.ndarray], partitions: Tuple) -> Optional[np.ndarray]:
+    if tops_2d is None:
+        return None
+    _, y_parts, x_parts = partitions
+    out = np.zeros((len(y_parts), len(x_parts)), dtype=np.float64)
+    for jc, (j0, j1) in enumerate(y_parts):
+        for ic, (i0, i1) in enumerate(x_parts):
+            out[jc, ic] = float(np.mean(tops_2d[j0:j1, i0:i1]))
+    return out
 
 
 def _ensure_initial_ensemble() -> None:
@@ -369,6 +413,8 @@ async def add_security_headers(request: Request, call_next):
 
 generation_status = {
     "is_running": False,
+    "ensemble_id": None,
+    "updated_at": 0.0,
     "current_step": 0,
     "total_steps": 0,
     "message": "Idle",
@@ -423,6 +469,28 @@ class GenerateRequest(BaseModel):
     initial_pressure: float = Field(default=250.0, ge=30.0, le=700.0)
     well_pattern: Literal["five_spot", "inverted_five_spot", "line_drive", "peripheral"] = "five_spot"
     collector_preset: Literal["balanced", "layered", "channel", "uniform"] = "balanced"
+    top_depth_m: float = Field(default=2400.0, ge=200.0, le=5000.0)
+    owc_depth_m: Optional[float] = Field(default=None, ge=200.0, le=6000.0)
+    structure_type: Literal["flat", "anticline", "monocline", "syncline"] = "flat"
+    structure_amplitude_m: float = Field(default=0.0, ge=0.0, le=150.0)
+    # Oil-water relative permeability (SWOF Corey / LET)
+    relperm_model: Literal["corey", "let"] = "corey"
+    swc: float = Field(default=0.20, ge=0.02, le=0.45)
+    sor: float = Field(default=0.25, ge=0.02, le=0.45)
+    krw_max: float = Field(default=0.65, ge=0.05, le=1.0)
+    kro_max: float = Field(default=1.00, ge=0.10, le=1.0)
+    corey_nw: float = Field(default=2.0, ge=0.5, le=6.0)
+    corey_no: float = Field(default=2.0, ge=0.5, le=6.0)
+    let_lw: float = Field(default=2.0, ge=0.5, le=6.0)
+    let_ew: float = Field(default=1.0, ge=0.1, le=10.0)
+    let_tw: float = Field(default=2.0, ge=0.5, le=6.0)
+    let_lo: float = Field(default=2.0, ge=0.5, le=6.0)
+    let_eo: float = Field(default=1.0, ge=0.1, le=10.0)
+    let_to: float = Field(default=2.0, ge=0.5, le=6.0)
+    # Petrophysics K(phi) relationship
+    perm_law: Literal["log10", "power", "exp"] = "log10"
+    perm_a: Optional[float] = Field(default=None, ge=-100.0, le=1e6)
+    perm_b: Optional[float] = Field(default=None, ge=-20.0, le=50.0)
     # Submodule 2: Ready Eclipse deck
     deck_source: Literal["ex1", "spe9", "spe10_model1", "upload"] = "ex1"
     upload_id: Optional[str] = None
@@ -724,11 +792,22 @@ def get_model_3d(ensemble_id: str, model_id: str, property_name: str = "PORO"):
     arr_3d, (nx, ny, nz) = _load_model_property(ens_dir, model_id, manifest, prop)
 
     cell_m = manifest.get("cell_size_m") or {"dx": 50.0, "dy": 50.0, "dz": 5.0}
+    dx_v = float(cell_m.get("dx", 50.0))
+    dy_v = float(cell_m.get("dy", 50.0))
+    dz_v = float(cell_m.get("dz", 5.0))
+    tops_2d = _load_model_tops(ens_dir, model_id, manifest)
+    struct_info = manifest.get("structure") or {}
+
     z_coords, y_coords, x_coords = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing="ij")
+    if tops_2d is not None:
+        z_m_arr = tops_2d[None, :, :] + (z_coords + 0.5) * dz_v
+    else:
+        z_m_arr = (z_coords + 0.5) * dz_v
 
     x_flat = x_coords.flatten()
     y_flat = y_coords.flatten()
     z_flat = z_coords.flatten()
+    z_m_flat = z_m_arr.flatten()
     v_flat = arr_3d.flatten()
 
     total = len(v_flat)
@@ -738,8 +817,18 @@ def get_model_3d(ensemble_id: str, model_id: str, property_name: str = "PORO"):
         x_flat = x_flat[::stride]
         y_flat = y_flat[::stride]
         z_flat = z_flat[::stride]
+        z_m_flat = z_m_flat[::stride]
         v_flat = v_flat[::stride]
         downsampled = True
+
+    wells = manifest.get("wells", [])
+    well_tops = []
+    for w in wells:
+        off = 0 if w.get("zero_based", True) else 1
+        wi = int(np.clip(int(w["i"]) - off, 0, max(0, nx - 1)))
+        wj = int(np.clip(int(w["j"]) - off, 0, max(0, ny - 1)))
+        top_w = float(tops_2d[wj, wi]) if tops_2d is not None else 0.0
+        well_tops.append(round(top_w, 2))
 
     return {
         "property": prop,
@@ -747,14 +836,18 @@ def get_model_3d(ensemble_id: str, model_id: str, property_name: str = "PORO"):
         "nx": nx,
         "ny": ny,
         "nz": nz,
-        "dx": float(cell_m.get("dx", 50.0)),
-        "dy": float(cell_m.get("dy", 50.0)),
-        "dz": float(cell_m.get("dz", 5.0)),
-        "wells": manifest.get("wells", []),
+        "dx": dx_v,
+        "dy": dy_v,
+        "dz": dz_v,
+        "wells": wells,
+        "well_tops": well_tops,
+        "has_structure": tops_2d is not None,
+        "structure": struct_info if struct_info else None,
         "downsampled": downsampled,
         "x": x_flat.tolist(),
         "y": y_flat.tolist(),
         "z": z_flat.tolist(),
+        "z_m": [round(float(val), 2) for val in z_m_flat],
         "values": [round(float(v), 4) for v in v_flat],
     }
 
@@ -1049,6 +1142,20 @@ def get_qc_diagnostic(ensemble_id: Optional[str] = None, model_id: Optional[str]
             "permx": [round(float(val), 2) for val in base_k.flatten()[::4]],
         }
 
+    petro_info = manifest.get("petrophysics") or {}
+    petro_law = str(petro_info.get("law", "log10"))
+    petro_a = petro_info.get("a")
+    petro_b = petro_info.get("b")
+    phi_min = max(0.02, float(np.min(synth_p)) - 0.01)
+    phi_max = min(0.45, max(phi_min + 0.05, float(np.max(synth_p)) + 0.01))
+    phi_grid = np.linspace(phi_min, phi_max, 40)
+    k_grid = PetrophysicsEngine.evaluate_perm_curve(phi_grid, perm_law=petro_law, perm_a=petro_a, perm_b=petro_b)
+    law_labels = {
+        "log10": "lg(K) = a·φ + b",
+        "power": "K = a·φ^b",
+        "exp": "K = a·exp(b·φ)",
+    }
+
     return {
         "single_layer": nz <= 1,
         "mode": manifest.get("mode", "deck"),
@@ -1064,6 +1171,15 @@ def get_qc_diagnostic(ensemble_id: Optional[str] = None, model_id: Optional[str]
         "variogram_y_synth": [round(float(val), 5) for val in g_y_synth] if len(g_y_synth) else [],
         "base_scatter": base_scatter,
         "synth_scatter": synth_scatter,
+        "petro_curve": {
+            "law": petro_law,
+            "a": petro_a,
+            "b": petro_b,
+            "label": f"Тренд {law_labels.get(petro_law, petro_law)}",
+            "poro": [round(float(val), 4) for val in phi_grid],
+            "permx": [round(float(val), 2) for val in k_grid],
+        },
+        "relperm": manifest.get("relperm"),
         "summary_metrics": summary_metrics,
     }
 
@@ -1377,12 +1493,12 @@ def upscale_uploaded_model(req: UpscaleUploadRequest, request: Request):
             new_upload_id = f"up_upscaled_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
             UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
             new_up_dir = _safe_path(UPLOADS_DIR, new_upload_id)
-            inc_dir = new_up_dir / "LIBRARY_OF_MODULS"
-            inc_dir.mkdir(parents=True, exist_ok=True)
+            grid_dir = new_up_dir / "GRID"
+            grid_dir.mkdir(parents=True, exist_ok=True)
 
             model_stem = "UPSCALED_BASE"
             for kw, arr in up_res["properties"].items():
-                DeckParser.write_property_inc(inc_dir / f"{model_stem}_{kw}.inc", kw, arr)
+                DeckParser.write_property_inc(grid_dir / f"{model_stem}_{kw}.inc", kw, arr)
 
             new_master = write_cartesian_deck(
                 model_dir=new_up_dir,
@@ -1497,6 +1613,12 @@ def upscale_existing_model(req: UpscaleModelRequest, request: Request):
                 fluid = manifest.get("fluid") or {}
                 p_init = float(fluid.get("initial_pressure", 250.0))
                 mu_o = float(fluid.get("oil_viscosity", 2.0))
+                relperm_cfg = manifest.get("relperm")
+                struct_info = manifest.get("structure") or {}
+                top_depth_v = float(struct_info.get("top_depth_m") or 2400.0)
+                owc_v = struct_info.get("owc_depth_m")
+                fine_tops = _load_model_tops(ens_dir, req.model_id, manifest)
+                coarse_tops = _coarsen_tops_2d(fine_tops, up_res["partitions"])
                 raw_wells = manifest.get("wells")
                 if not raw_wells:
                     from engine.deck_builder import generate_well_pattern
@@ -1510,7 +1632,16 @@ def upscale_existing_model(req: UpscaleModelRequest, request: Request):
                     time_days = cached_fine["time_days"]
                 else:
                     fine_sim = ReservoirProxySimulator(
-                        dimens=(nx, ny, nz), dx=dx, dy=dy, dz=dz, initial_pressure=p_init, oil_viscosity=mu_o
+                        dimens=(nx, ny, nz),
+                        dx=dx,
+                        dy=dy,
+                        dz=dz,
+                        initial_pressure=p_init,
+                        oil_viscosity=mu_o,
+                        relperm_config=relperm_cfg,
+                        top_depth=top_depth_v,
+                        owc_depth=owc_v,
+                        tops_2d=fine_tops,
                     )
                     fine_sim_res = fine_sim.simulate(
                         props["PORO"], props["PERMX"], props["PERMY"], props["PERMZ"],
@@ -1520,7 +1651,16 @@ def upscale_existing_model(req: UpscaleModelRequest, request: Request):
                     time_days = fine_sim_res["time_days"]
 
                 coarse_sim = ReservoirProxySimulator(
-                    dimens=(cnx, cny, cnz), dx=dx_c, dy=dy_c, dz=dz_c, initial_pressure=p_init, oil_viscosity=mu_o
+                    dimens=(cnx, cny, cnz),
+                    dx=dx_c,
+                    dy=dy_c,
+                    dz=dz_c,
+                    initial_pressure=p_init,
+                    oil_viscosity=mu_o,
+                    relperm_config=relperm_cfg,
+                    top_depth=top_depth_v,
+                    owc_depth=owc_v,
+                    tops_2d=coarse_tops,
                 )
                 coarse_flow = coarse_sim.simulate(
                     up_res["properties"]["PORO"],
@@ -1639,12 +1779,18 @@ def export_upscaled_zip(
 
             spool = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
             try:
+                struct_info = manifest.get("structure") or {}
+                top_depth_v = float(struct_info.get("top_depth_m") or 2400.0)
+                owc_v = struct_info.get("owc_depth_m")
+                fine_tops = _load_model_tops(ens_dir, model_id, manifest)
+                coarse_tops = _coarsen_tops_2d(fine_tops, up_res["partitions"])
+                relperm_cfg = manifest.get("relperm")
                 with tempfile.TemporaryDirectory() as tmp_dir:
                     out_path = Path(tmp_dir)
-                    inc_dir = out_path / "LIBRARY_OF_MODULS"
-                    inc_dir.mkdir(parents=True, exist_ok=True)
+                    grid_dir = out_path / "GRID"
+                    grid_dir.mkdir(parents=True, exist_ok=True)
                     for kw, arr in up_res["properties"].items():
-                        DeckParser.write_property_inc(inc_dir / f"{deck_stem}_{kw}.inc", kw, arr)
+                        DeckParser.write_property_inc(grid_dir / f"{deck_stem}_{kw}.inc", kw, arr)
                     write_cartesian_deck(
                         model_dir=out_path,
                         model_name=deck_stem,
@@ -1657,9 +1803,13 @@ def export_upscaled_zip(
                         initial_pressure=p_init,
                         wells=coarse_wells,
                         timesteps_days=t_steps,
+                        top_depth=top_depth_v,
                         dxv=up_res.get("dxv_coarse"),
                         dyv=up_res.get("dyv_coarse"),
                         dzv=up_res.get("dzv_coarse"),
+                        owc_depth=owc_v,
+                        tops_2d=coarse_tops,
+                        relperm_config=relperm_cfg,
                     )
                     with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED) as zf:
                         for f in sorted(out_path.rglob("*")):
@@ -1740,6 +1890,7 @@ def _run_batch_task(
 ):
     def progress(step, total, msg):
         with _generation_lock:
+            generation_status["updated_at"] = time.monotonic()
             generation_status["current_step"] = step
             generation_status["total_steps"] = total
             generation_status["message"] = msg
@@ -1749,6 +1900,22 @@ def _run_batch_task(
         active_gen = generator_instance
         if req.mode == "deck" and staged_base_path is not None:
             active_gen = SyntheticDataGenerator(base_model_path=staged_base_path)
+
+        relperm_cfg = {
+            "model": req.relperm_model,
+            "swc": req.swc,
+            "sor": req.sor,
+            "krw_max": req.krw_max,
+            "kro_max": req.kro_max,
+            "nw": req.corey_nw,
+            "no": req.corey_no,
+            "lw": req.let_lw,
+            "ew": req.let_ew,
+            "tw": req.let_tw,
+            "lo": req.let_lo,
+            "eo": req.let_eo,
+            "to": req.let_to,
+        }
 
         res = active_gen.generate_ensemble(
             n_models=req.n_models,
@@ -1776,6 +1943,14 @@ def _run_batch_task(
             well_pattern=req.well_pattern,
             collector_preset=req.collector_preset,
             source_model_label=source_label,
+            top_depth_m=req.top_depth_m,
+            owc_depth_m=req.owc_depth_m,
+            structure_type=req.structure_type,
+            structure_amplitude_m=req.structure_amplitude_m,
+            relperm_config=relperm_cfg,
+            perm_law=req.perm_law,
+            perm_a=req.perm_a,
+            perm_b=req.perm_b,
         )
         _cleanup_old_ensembles(max_keep=MAX_KEPT_ENSEMBLES)
         safe_result = {
@@ -1785,12 +1960,14 @@ def _run_batch_task(
             "models": res.get("models", []),
         }
         with _generation_lock:
+            generation_status["updated_at"] = time.monotonic()
             generation_status["last_result"] = safe_result
             generation_status["message"] = "Completed successfully!"
     except Exception as exc:
         logger.exception("Ensemble generation failed: %s", exc)
         shutil.rmtree(target_dir, ignore_errors=True)
         with _generation_lock:
+            generation_status["updated_at"] = time.monotonic()
             generation_status["last_result"] = None
             generation_status["message"] = "Ошибка при генерации ансамбля моделей. Проверьте исходные параметры."
     finally:
@@ -1798,6 +1975,7 @@ def _run_batch_task(
             shutil.rmtree(staged_dir, ignore_errors=True)
         with _generation_lock:
             generation_status["is_running"] = False
+            generation_status["updated_at"] = time.monotonic()
 
 
 @app.post("/api/generate")
@@ -1805,6 +1983,12 @@ def start_generation(req: GenerateRequest, background_tasks: BackgroundTasks, re
     """Triggers batch generation of synthetic models with grid guard, rate-limit, and concurrency lock."""
     if generator_instance is None:
         raise HTTPException(status_code=503, detail="Generator service not initialized")
+
+    if (req.swc + req.sor) > 0.85 + 1e-9:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Сумма Swc + Sor ({req.swc + req.sor:.2f}) не должна превышать 0.85.",
+        )
 
     if req.mode == "builder":
         try:
@@ -1838,8 +2022,12 @@ def start_generation(req: GenerateRequest, background_tasks: BackgroundTasks, re
 
     with _generation_lock:
         if generation_status["is_running"]:
-            raise HTTPException(status_code=409, detail="Генерация уже выполняется.")
+            stale_sec = time.monotonic() - float(generation_status.get("updated_at") or 0.0)
+            if stale_sec <= 300.0:
+                raise HTTPException(status_code=409, detail="Генерация уже выполняется.")
         generation_status["is_running"] = True
+        generation_status["ensemble_id"] = ensemble_id
+        generation_status["updated_at"] = time.monotonic()
         generation_status["current_step"] = 0
         generation_status["total_steps"] = req.n_models
         generation_status["last_result"] = None

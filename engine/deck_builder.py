@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from engine.deck_io import DeckParser
+from engine.relperm import format_swof_inc
 
 MAX_WEB_CELLS = 20_000
 MAX_PARSE_EXPANDED = 150_000
@@ -584,6 +585,47 @@ def _wrap_tokens(tokens: List[str], per_line: int = 8) -> str:
     return "\n".join(lines)
 
 
+def build_top_surface(
+    nx: int,
+    ny: int,
+    top_depth: float = 2400.0,
+    structure_type: str = "flat",
+    amplitude_m: float = 0.0,
+) -> np.ndarray:
+    """
+    Build a 2D structural top surface (ny, nx) in TVD meters (positive downward).
+    Supports 'flat', 'anticline', 'monocline', and 'syncline'.
+    """
+    nx_i = max(1, int(nx))
+    ny_i = max(1, int(ny))
+    t0 = float(top_depth)
+    amp = max(0.0, float(amplitude_m))
+    stype = str(structure_type or "flat").strip().lower()
+    if stype == "flat" or amp <= 1e-6 or (nx_i == 1 and ny_i == 1):
+        return np.full((ny_i, nx_i), t0, dtype=np.float64)
+
+    xn = np.linspace(-1.0, 1.0, nx_i) if nx_i > 1 else np.array([0.0], dtype=np.float64)
+    yn = np.linspace(-1.0, 1.0, ny_i) if ny_i > 1 else np.array([0.0], dtype=np.float64)
+    if stype == "monocline":
+        x_frac = np.linspace(0.0, 1.0, nx_i) if nx_i > 1 else np.linspace(0.0, 1.0, ny_i)
+        if nx_i > 1:
+            return t0 + amp * np.broadcast_to(x_frac[None, :], (ny_i, nx_i)).copy()
+        return t0 + amp * np.broadcast_to(x_frac[:, None], (ny_i, nx_i)).copy()
+
+    r2 = (yn[:, None] ** 2) + (xn[None, :] ** 2)
+    gauss = np.exp(-2.2 * r2)
+    span = max(float(np.max(gauss) - np.min(gauss)), 1e-9)
+    if stype == "anticline":
+        # Crest at top_depth in center, dipping downward to top_depth + amp at flanks
+        frac = (float(np.max(gauss)) - gauss) / span
+    elif stype == "syncline":
+        # Edges at top_depth, trough dipping downward to top_depth + amp at center
+        frac = (gauss - float(np.min(gauss))) / span
+    else:
+        raise ValueError(f"Unsupported structure_type: {structure_type}")
+    return t0 + amp * frac
+
+
 def write_cartesian_deck(
     model_dir: Path,
     model_name: str,
@@ -600,25 +642,34 @@ def write_cartesian_deck(
     dxv: Optional[List[float]] = None,
     dyv: Optional[List[float]] = None,
     dzv: Optional[List[float]] = None,
+    owc_depth: Optional[float] = None,
+    tops_2d: Optional[np.ndarray] = None,
+    relperm_config: Optional[Dict] = None,
 ) -> Path:
     """
-    Write a valid standalone 2-phase (OIL+WATER) Cartesian Eclipse .DATA deck and
-    LIBRARY_OF_MODULS matching physical dimensions, dead-oil PVDO, and well controls.
+    Write a valid standalone 2-phase (OIL+WATER) Cartesian Eclipse .DATA deck with
+    section-sorted include folders (GRID/, PROPS/, SOLUTION/, SUMMARY/, SCHEDULE/),
+    structural TOPS, custom EQUIL OWC, and Corey/LET SWOF tables.
     """
     nx, ny, nz = dimens
     total_cells = nx * ny * nz
-    mod_dir = model_dir / "LIBRARY_OF_MODULS"
-    mod_dir.mkdir(parents=True, exist_ok=True)
+    grid_dir = model_dir / "GRID"
+    props_dir = model_dir / "PROPS"
+    solution_dir = model_dir / "SOLUTION"
+    summary_dir = model_dir / "SUMMARY"
+    schedule_dir = model_dir / "SCHEDULE"
+    for sec_dir in (grid_dir, props_dir, solution_dir, summary_dir, schedule_dir):
+        sec_dir.mkdir(parents=True, exist_ok=True)
 
-    # DENSITY.INC
-    (mod_dir / "DENSITY.INC").write_text(
+    # PROPS/DENSITY.INC
+    (props_dir / "DENSITY.INC").write_text(
         "DENSITY\n"
         "-- Oil(kg/m3)  Water(kg/m3)  Gas(kg/m3)\n"
         f"  {oil_density:.2f}      1000.00       0.85 /\n",
         encoding="utf-8",
     )
 
-    # PVDO.INC (2-phase dead oil covering full operating pressure span without extrapolation)
+    # PROPS/PVDO.INC (2-phase dead oil covering full operating pressure span without extrapolation)
     prod_bhps = [float(w["bhp"]) for w in wells if w.get("type") != "INJ" and w.get("bhp") is not None]
     inj_bhps = [float(w["bhp"]) for w in wells if w.get("type") == "INJ" and w.get("bhp") is not None]
     p_low_cand = [initial_pressure * 0.4] + [b * 0.8 for b in prod_bhps]
@@ -629,7 +680,7 @@ def write_cartesian_deck(
     mu_mid = max(0.15, float(oil_viscosity))
     mu_low = round(max(0.10, mu_mid * 0.94), 4)
     mu_high = round(mu_mid * 1.08, 4)
-    (mod_dir / "PVDO.INC").write_text(
+    (props_dir / "PVDO.INC").write_text(
         "PVDO\n"
         "-- P(bar)   Bo(rm3/sm3)   Viscosity(cP)\n"
         f"  {p_low:.2f}    1.1200        {mu_low:.4f}\n"
@@ -638,53 +689,45 @@ def write_cartesian_deck(
         encoding="utf-8",
     )
 
-    # PVTW.INC & ROCK.INC
-    (mod_dir / "PVTW.INC").write_text(
+    # PROPS/PVTW.INC, PROPS/ROCK.INC, PROPS/SWOF.INC
+    (props_dir / "PVTW.INC").write_text(
         "PVTW\n"
         f"  {initial_pressure:.2f}  1.005  1.45E-5  0.50  0.0 /\n",
         encoding="utf-8",
     )
-    (mod_dir / "ROCK.INC").write_text(
+    (props_dir / "ROCK.INC").write_text(
         "ROCK\n"
         f"  {initial_pressure:.2f}  1.45E-5 /\n",
         encoding="utf-8",
     )
-
-    # OFP.INC
-    (mod_dir / "OFP.INC").write_text(
-        "SWOF\n"
-        "-- Sw      Krw      Krow     Pcow(bar)\n"
-        "  0.2000   0.0000   1.0000   0.500\n"
-        "  0.3000   0.0150   0.6400   0.250\n"
-        "  0.4000   0.0650   0.3600   0.120\n"
-        "  0.5000   0.1550   0.1600   0.060\n"
-        "  0.6000   0.2900   0.0450   0.020\n"
-        "  0.7500   0.6200   0.0000   0.000\n"
-        "  1.0000   1.0000   0.0000   0.000 /\n",
+    (props_dir / "SWOF.INC").write_text(
+        format_swof_inc(relperm_config),
         encoding="utf-8",
     )
 
-    # EQUIL.INC (2-phase oil-water)
-    owc = top_depth + max(50.0, nz * dz + 40.0)
-    (mod_dir / "EQUIL.INC").write_text(
+    # SOLUTION/EQUIL.INC (2-phase oil-water with configurable OWC)
+    has_tops = tops_2d is not None and np.asarray(tops_2d).shape == (ny, nx)
+    max_top = float(np.max(tops_2d)) if has_tops else float(top_depth)
+    owc = float(owc_depth) if owc_depth is not None else round(max_top + max(5.0, nz * dz + 5.0), 2)
+    (solution_dir / "EQUIL.INC").write_text(
         "EQUIL\n"
         "-- DATUM   PRESS     OWC     PCOW   GOC  PCOG  RSVD  RVVD  ACCURACY\n"
         f"  {top_depth:.2f}  {initial_pressure:.2f}  {owc:.2f}  0.000  0.0  0.000  0     0     0 /\n",
         encoding="utf-8",
     )
 
-    # SUMMARY.INC (wrapped cleanly under 80 columns for Eclipse compatibility)
+    # SUMMARY/SUMMARY.INC (wrapped cleanly under 80 columns for Eclipse compatibility)
     if wells:
         wbhp_tokens = [f"'{w['name']}'" for w in wells]
         wbhp_block = "WBHP\n" + _wrap_tokens(wbhp_tokens, per_line=5) + " /\n"
     else:
         wbhp_block = ""
-    (mod_dir / "SUMMARY.INC").write_text(
+    (summary_dir / "SUMMARY.INC").write_text(
         f"FOPR\nFWPR\nFOPT\nFWPT\nFWCT\nFPR\n{wbhp_block}",
         encoding="utf-8",
     )
 
-    # SCHEDULE.SCH (wells belong to valid sub-group 'G1', never reserved root 'FIELD')
+    # SCHEDULE/SCHEDULE.SCH (wells belong to valid sub-group 'G1', never reserved root 'FIELD')
     sched_lines = [
         "GRUPTREE",
         "  'G1'  'FIELD' /",
@@ -695,11 +738,14 @@ def write_cartesian_deck(
     ]
     for w in wells:
         off = 1 if w.get("zero_based", True) else 0
-        wi = int(w["i"]) + off
-        wj = int(w["j"]) + off
+        wi_0 = max(0, min(nx - 1, int(w["i"]) + off - 1))
+        wj_0 = max(0, min(ny - 1, int(w["j"]) + off - 1))
+        wi = wi_0 + 1
+        wj = wj_0 + 1
+        w_depth = float(tops_2d[wj_0, wi_0]) if has_tops else float(top_depth)
         phase = "WATER" if w["type"] == "INJ" else "OIL"
         sched_lines.append(
-            f"  '{w['name']}'  'G1'  {wi}  {wj}  {top_depth:.1f}  '{phase}' /"
+            f"  '{w['name']}'  'G1'  {wi}  {wj}  {w_depth:.2f}  '{phase}' /"
         )
     sched_lines.append("/")
     sched_lines.append("")
@@ -743,7 +789,7 @@ def write_cartesian_deck(
     else:
         tstep_body = "  24*120.0 /"
     sched_lines.extend(["TSTEP", tstep_body])
-    (mod_dir / "SCHEDULE.SCH").write_text("\n".join(sched_lines) + "\n", encoding="utf-8")
+    (schedule_dir / "SCHEDULE.SCH").write_text("\n".join(sched_lines) + "\n", encoding="utf-8")
 
     # Master .DATA file
     layer_cells = nx * ny
@@ -760,6 +806,16 @@ def write_cartesian_deck(
     else:
         dz_sec = f"DZ\n  {total_cells}*{dz:.4f} /\n"
 
+    if has_tops and np.ptp(tops_2d) > 1e-4:
+        DeckParser.write_property_inc(
+            grid_dir / f"{model_name}_TOPS.inc",
+            "TOPS",
+            np.asarray(tops_2d, dtype=np.float64).reshape((1, ny, nx)),
+        )
+        tops_sec = f"INCLUDE\n  'GRID/{model_name}_TOPS.inc' /\n\n"
+    else:
+        tops_sec = f"TOPS\n  {layer_cells}*{top_depth:.2f} /\n\n"
+
     data_content = (
         "RUNSPEC\n\n"
         "TITLE\n"
@@ -770,45 +826,44 @@ def write_cartesian_deck(
         "WATER\n"
         "METRIC\n"
         "TABDIMS\n"
-        "  1  1  20  20  1  20  20  1 /\n"
+        "  1  1  25  20  1  20  20  1 /\n"
         "WELLDIMS\n"
         f"  {max(10, len(wells) + 2)}  {max(4, nz)}  2  {max(10, len(wells) + 2)} /\n"
         "START\n"
         "  1 'JAN' 2026 /\n\n"
         "GRID\n\n"
         f"{dx_sec}{dy_sec}{dz_sec}"
-        "TOPS\n"
-        f"  {layer_cells}*{top_depth:.2f} /\n\n"
+        f"{tops_sec}"
         "INCLUDE\n"
-        f"  'LIBRARY_OF_MODULS/{model_name}_PORO.inc' /\n"
+        f"  'GRID/{model_name}_PORO.inc' /\n"
         "INCLUDE\n"
-        f"  'LIBRARY_OF_MODULS/{model_name}_PERMX.inc' /\n"
+        f"  'GRID/{model_name}_PERMX.inc' /\n"
         "INCLUDE\n"
-        f"  'LIBRARY_OF_MODULS/{model_name}_PERMY.inc' /\n"
+        f"  'GRID/{model_name}_PERMY.inc' /\n"
         "INCLUDE\n"
-        f"  'LIBRARY_OF_MODULS/{model_name}_PERMZ.inc' /\n"
+        f"  'GRID/{model_name}_PERMZ.inc' /\n"
         "INCLUDE\n"
-        f"  'LIBRARY_OF_MODULS/{model_name}_NTG.inc' /\n\n"
+        f"  'GRID/{model_name}_NTG.inc' /\n\n"
         "PROPS\n\n"
         "INCLUDE\n"
-        "  'LIBRARY_OF_MODULS/DENSITY.INC' /\n"
+        "  'PROPS/DENSITY.INC' /\n"
         "INCLUDE\n"
-        "  'LIBRARY_OF_MODULS/PVDO.INC' /\n"
+        "  'PROPS/PVDO.INC' /\n"
         "INCLUDE\n"
-        "  'LIBRARY_OF_MODULS/PVTW.INC' /\n"
+        "  'PROPS/PVTW.INC' /\n"
         "INCLUDE\n"
-        "  'LIBRARY_OF_MODULS/ROCK.INC' /\n"
+        "  'PROPS/ROCK.INC' /\n"
         "INCLUDE\n"
-        "  'LIBRARY_OF_MODULS/OFP.INC' /\n\n"
+        "  'PROPS/SWOF.INC' /\n\n"
         "SOLUTION\n\n"
         "INCLUDE\n"
-        "  'LIBRARY_OF_MODULS/EQUIL.INC' /\n\n"
+        "  'SOLUTION/EQUIL.INC' /\n\n"
         "SUMMARY\n\n"
         "INCLUDE\n"
-        "  'LIBRARY_OF_MODULS/SUMMARY.INC' /\n\n"
+        "  'SUMMARY/SUMMARY.INC' /\n\n"
         "SCHEDULE\n\n"
         "INCLUDE\n"
-        "  'LIBRARY_OF_MODULS/SCHEDULE.SCH' /\n\n"
+        "  'SCHEDULE/SCHEDULE.SCH' /\n\n"
         "END\n"
     )
     data_path = model_dir / f"{model_name}.DATA"

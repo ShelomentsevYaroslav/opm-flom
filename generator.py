@@ -18,6 +18,7 @@ import numpy as np
 
 from engine.deck_builder import (
     MAX_WEB_CELLS,
+    build_top_surface,
     compute_builder_grid,
     generate_well_pattern,
     parse_deck_simulation_params,
@@ -27,6 +28,7 @@ from engine.deck_io import DeckParser
 from engine.geostats import GeostatisticalEngine
 from engine.petrophysics import PetrophysicsEngine
 from engine.proxy_flow import ReservoirProxySimulator
+from engine.relperm import normalize_relperm_config
 from engine.validator import ReservoirValidator
 
 
@@ -202,7 +204,7 @@ def _patch_deck_for_missing_includes(
     updated = "".join(out_lines)
     remaining_kws = [k for k in unmapped_kws if k.upper() not in replaced]
     if remaining_kws:
-        joined = "\n".join(f"INCLUDE\n  'LIBRARY_OF_MODULS/{model_id}_{k}.inc' /" for k in remaining_kws)
+        joined = "\n".join(f"INCLUDE\n  'GRID/{model_id}_{k}.inc' /" for k in remaining_kws)
         if re.search(r"(?im)^\s*EDIT\b", updated):
             updated = re.sub(r"(?im)(^\s*EDIT\b)", f"{joined}\n\n\\1", updated, count=1)
         elif re.search(r"(?im)^\s*PROPS\b", updated):
@@ -274,6 +276,14 @@ class SyntheticDataGenerator:
         collector_preset: str = "balanced",
         source_model_label: Optional[str] = None,
         max_cells: int = MAX_WEB_CELLS,
+        top_depth_m: float = 2400.0,
+        owc_depth_m: Optional[float] = None,
+        structure_type: str = "flat",
+        structure_amplitude_m: float = 0.0,
+        relperm_config: Optional[Dict] = None,
+        perm_law: str = "log10",
+        perm_a: Optional[float] = None,
+        perm_b: Optional[float] = None,
     ) -> Dict:
         """Generates N synthetic reservoir realizations with IMPES dynamic simulation and ML packaging."""
         if sim_engine != "proxy":
@@ -323,6 +333,19 @@ class SyntheticDataGenerator:
             used_initial_pressure = float(initial_pressure)
             prop_inc_map: Dict[str, Path] = {}
             is_ex1_baseline = False
+            tops_2d: Optional[np.ndarray] = build_top_surface(
+                nx,
+                ny,
+                top_depth=top_depth_m,
+                structure_type=structure_type,
+                amplitude_m=structure_amplitude_m,
+            )
+            effective_owc: Optional[float] = (
+                float(owc_depth_m)
+                if owc_depth_m is not None
+                else round(float(np.max(tops_2d)) + nz * dz + 5.0, 2)
+            )
+            bottom_depth_m: Optional[float] = round(float(np.max(tops_2d)) + nz * dz, 2)
         else:
             if self.base_model is None or not self.base_model_path.is_file():
                 raise FileNotFoundError(f"Baseline model not found: {self.base_model_path}")
@@ -351,6 +374,19 @@ class SyntheticDataGenerator:
                 self.base_model_path.name == "HEAD_OF_MODEL_1.DATA"
                 and self.base_model_path.parent.name == "baseline_deck"
             )
+            tops_2d = None
+            effective_owc = None
+            bottom_depth_m = None
+
+        relperm_cfg = normalize_relperm_config(relperm_config)
+        use_custom_perm_law = (str(perm_law).lower() != "log10") or (perm_a is not None) or (perm_b is not None)
+        used_perm_law = str(perm_law).lower() if use_custom_perm_law else "log10"
+        used_a, used_b = PetrophysicsEngine.resolve_perm_params(
+            used_perm_law,
+            perm_a=perm_a if use_custom_perm_law else None,
+            perm_b=perm_b if use_custom_perm_law else None,
+            calibration=calibration,
+        )
 
         effective_rz = 1.0 if nz == 1 else float(rz)
 
@@ -361,6 +397,10 @@ class SyntheticDataGenerator:
             dz=dz,
             initial_pressure=used_initial_pressure,
             oil_viscosity=used_oil_viscosity,
+            relperm_config=relperm_cfg,
+            top_depth=top_depth_m,
+            owc_depth=effective_owc,
+            tops_2d=tops_2d,
         )
 
         builder_steps = None
@@ -385,6 +425,19 @@ class SyntheticDataGenerator:
                 "oil_viscosity": round(used_oil_viscosity, 3),
                 "oil_density": round(used_oil_density, 2),
                 "initial_pressure": round(used_initial_pressure, 2),
+            },
+            "relperm": relperm_cfg,
+            "structure": {
+                "type": structure_type if mode == "builder" else "flat",
+                "amplitude_m": round(float(structure_amplitude_m), 2) if mode == "builder" else 0.0,
+                "top_depth_m": round(float(top_depth_m), 2) if mode == "builder" else None,
+                "owc_depth_m": round(float(effective_owc), 2) if effective_owc is not None else None,
+                "bottom_depth_m": bottom_depth_m,
+            },
+            "petrophysics": {
+                "law": used_perm_law,
+                "a": round(float(used_a), 4),
+                "b": round(float(used_b), 4),
             },
             "well_pattern": well_pattern if mode == "builder" else "deck_wells",
             "wells": wells,
@@ -415,13 +468,12 @@ class SyntheticDataGenerator:
         for i in range(1, n_models + 1):
             seed = base_seed + i * 17
             model_id = f"SYNTH_{i:03d}"
-            msg = f"Generating model {i}/{n_models} ({model_id})..."
+            msg = f"Генерация модели {i}/{n_models} ({model_id})..."
             if progress_callback:
                 progress_callback(i, n_models, msg)
 
             model_dir = target_dir / model_id
-            inc_dir = model_dir / "LIBRARY_OF_MODULS"
-            inc_dir.mkdir(parents=True, exist_ok=True)
+            model_dir.mkdir(parents=True, exist_ok=True)
 
             # 1. Geostatistical Porosity generation
             if mode == "builder":
@@ -456,16 +508,21 @@ class SyntheticDataGenerator:
                 corr_factor=corr_factor,
                 aniso_z=aniso_z,
                 seed=seed + 7,
+                perm_law=used_perm_law,
+                perm_a=perm_a if use_custom_perm_law else None,
+                perm_b=perm_b if use_custom_perm_law else None,
             )
 
             # 3. Validation / QC
             baseline_props = self.base_model["properties"] if (mode == "deck" and self.base_model) else None
             qc_report = ReservoirValidator.validate_property_set(synth_props, baseline_props)
 
-            # 4. Serialize Eclipse Deck (.DATA + .INC)
+            # 4. Serialize Eclipse Deck (.DATA + section-sorted .INC)
             if mode == "builder":
+                grid_dir = model_dir / "GRID"
+                grid_dir.mkdir(parents=True, exist_ok=True)
                 for kw in ("PORO", "PERMX", "PERMY", "PERMZ", "NTG"):
-                    DeckParser.write_property_inc(inc_dir / f"{model_id}_{kw}.inc", kw, synth_props[kw])
+                    DeckParser.write_property_inc(grid_dir / f"{model_id}_{kw}.inc", kw, synth_props[kw])
                 write_cartesian_deck(
                     model_dir=model_dir,
                     model_name=model_id,
@@ -478,21 +535,27 @@ class SyntheticDataGenerator:
                     initial_pressure=used_initial_pressure,
                     wells=wells,
                     timesteps_days=builder_steps,
+                    top_depth=top_depth_m,
+                    owc_depth=effective_owc,
+                    tops_2d=tops_2d,
+                    relperm_config=relperm_cfg,
                 )
             else:
                 _copy_deck_tree(self.base_model_path.parent, model_dir)
                 unmapped_kws: List[str] = []
+                grid_dir = model_dir / "GRID"
                 for kw in ("PORO", "PERMX", "PERMY", "PERMZ", "NTG"):
                     if kw in prop_inc_map:
                         out_inc = model_dir / prop_inc_map[kw]
                     else:
-                        out_inc = inc_dir / f"{model_id}_{kw}.inc"
+                        grid_dir.mkdir(parents=True, exist_ok=True)
+                        out_inc = grid_dir / f"{model_id}_{kw}.inc"
                         unmapped_kws.append(kw)
                     DeckParser.write_property_inc(out_inc, kw, synth_props[kw])
 
                 master_data_file = model_dir / f"{model_id}.DATA"
                 base_text = self.base_model_path.read_text(encoding="utf-8", errors="ignore")
-                if (inc_dir / "SCHEDULRE.SCH").exists():
+                if (model_dir / "LIBRARY_OF_MODULS" / "SCHEDULRE.SCH").exists():
                     base_text = base_text.replace("SCHEDULE.SCH", "SCHEDULRE.SCH")
                 base_text = base_text.replace(
                     "EX1 - FIRST TUTORIAL FOR SCHEDULE",
@@ -509,6 +572,8 @@ class SyntheticDataGenerator:
             # 5. Hydrodynamic Simulation (3D IMPES Proxy)
             sim_results = None
             if run_simulation:
+                if progress_callback:
+                    progress_callback(i, n_models, f"Модель {i}/{n_models} ({model_id}): расчёт IMPES...")
                 sim_results = proxy_sim.simulate(
                     synth_props["PORO"],
                     synth_props["PERMX"],

@@ -11,9 +11,58 @@ import numpy as np
 class PetrophysicsEngine:
     """
     Calibrates and co-simulates reservoir petrophysical properties
-    preserving log-linear trends, cross-correlation coefficients,
-    and directional anisotropy (Kx, Ky, Kz).
+    preserving functional K(phi) trends (log10, power, exp),
+    cross-correlation coefficients, and directional anisotropy (Kx, Ky, Kz).
     """
+
+    PERM_LAWS = ("log10", "power", "exp")
+    PERM_LAW_DEFAULTS: Dict[str, Dict[str, float]] = {
+        "log10": {"a": 6.0, "b": 0.8},
+        "power": {"a": 15000.0, "b": 3.0},
+        "exp": {"a": 1.5, "b": 20.0},
+    }
+
+    @classmethod
+    def resolve_perm_params(
+        cls,
+        perm_law: str = "log10",
+        perm_a: Optional[float] = None,
+        perm_b: Optional[float] = None,
+        calibration: Optional[Dict[str, float]] = None,
+    ) -> Tuple[float, float]:
+        law = str(perm_law or "log10").strip().lower()
+        if law not in cls.PERM_LAWS:
+            raise ValueError(f"Unsupported permeability law: {perm_law}")
+        defaults = cls.PERM_LAW_DEFAULTS[law]
+        if law == "log10" and perm_a is None and perm_b is None and calibration is not None:
+            return float(calibration.get("slope", defaults["a"])), float(calibration.get("intercept", defaults["b"]))
+        a = float(defaults["a"]) if perm_a is None else float(perm_a)
+        b = float(defaults["b"]) if perm_b is None else float(perm_b)
+        return a, b
+
+    @classmethod
+    def evaluate_perm_curve(
+        cls,
+        poro: np.ndarray,
+        perm_law: str = "log10",
+        perm_a: Optional[float] = None,
+        perm_b: Optional[float] = None,
+        min_perm: float = 0.01,
+        max_perm: float = 10000.0,
+    ) -> np.ndarray:
+        """Evaluate deterministic K(phi) curve safely without NaN/Inf overflow."""
+        law = str(perm_law or "log10").strip().lower()
+        if law not in cls.PERM_LAWS:
+            raise ValueError(f"Unsupported permeability law: {perm_law}")
+        a, b = cls.resolve_perm_params(law, perm_a, perm_b)
+        phi = np.clip(np.asarray(poro, dtype=np.float64), 0.01, 0.60)
+        if law == "log10":
+            k_det = 10.0 ** np.clip(a * phi + b, -4.0, 6.0)
+        elif law == "power":
+            k_det = max(a, 1e-6) * (phi ** float(np.clip(b, 0.1, 10.0)))
+        else:
+            k_det = max(a, 1e-6) * np.exp(np.clip(b * phi, -12.0, 14.0))
+        return np.clip(k_det, min_perm, max_perm)
 
     @classmethod
     def calibrate_from_model(cls, properties: Dict[str, np.ndarray]) -> Dict[str, float]:
@@ -84,7 +133,10 @@ class PetrophysicsEngine:
         aniso_z: Optional[float] = None, # custom vertical anisotropy ratio Kz/Kh
         min_perm: float = 0.01,
         max_perm: float = 10000.0,
-        seed: Optional[int] = None
+        seed: Optional[int] = None,
+        perm_law: str = "log10",
+        perm_a: Optional[float] = None,
+        perm_b: Optional[float] = None,
     ) -> Dict[str, np.ndarray]:
         """
         Co-simulates PERMX, PERMY, PERMZ, and NTG conditioned on synthetic PORO.
@@ -100,17 +152,26 @@ class PetrophysicsEngine:
             "ntg_mean": 0.85
         }
 
-        slope = calib.get("slope", 6.0)
-        intercept = calib.get("intercept", 0.8)
-        base_std = calib.get("residual_std", 0.2)
+        law = str(perm_law or "log10").strip().lower()
         aniso_y = calib.get("anisotropy_y", 0.7)
         ratio_z = aniso_z if aniso_z is not None else calib.get("anisotropy_z", 0.2)
 
         # 1. Generate correlated log10(PERMX)
-        # log10(Kx) = slope * Phi + intercept + random_scatter
         shape = synthetic_poro.shape
-        # Deterministic component
-        mean_log_k = slope * synthetic_poro + intercept
+        if law == "log10" and perm_a is None and perm_b is None:
+            slope = calib.get("slope", 6.0)
+            intercept = calib.get("intercept", 0.8)
+            mean_log_k = slope * synthetic_poro + intercept
+        else:
+            det_k = cls.evaluate_perm_curve(
+                synthetic_poro,
+                perm_law=law,
+                perm_a=perm_a,
+                perm_b=perm_b,
+                min_perm=min_perm,
+                max_perm=max_perm,
+            )
+            mean_log_k = np.log10(np.maximum(det_k, 1e-6))
 
         # Match the exact requested Pearson correlation R between PORO and log10(PERMX):
         # R = signal_std / sqrt(signal_std^2 + scatter_std^2)

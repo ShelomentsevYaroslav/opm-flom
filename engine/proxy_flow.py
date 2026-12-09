@@ -11,7 +11,10 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
+from .relperm import evaluate_relperm, normalize_relperm_config
+
 _CG_TOL_KW = "rtol" if "rtol" in inspect.signature(spla.cg).parameters else "tol"
+_BICG_TOL_KW = "rtol" if "rtol" in inspect.signature(spla.bicgstab).parameters else "tol"
 
 
 class ReservoirProxySimulator:
@@ -47,7 +50,11 @@ class ReservoirProxySimulator:
         water_viscosity: float = 0.5,     # cP
         oil_viscosity: float = 2.0,       # cP
         sw_initial: float = 0.20,         # connate water saturation
-        sor: float = 0.25                 # residual oil saturation
+        sor: float = 0.25,                # residual oil saturation
+        relperm_config: Optional[Dict] = None,
+        top_depth: float = 2400.0,
+        owc_depth: Optional[float] = None,
+        tops_2d: Optional[np.ndarray] = None,
     ):
         self.nx, self.ny, self.nz = dimens
         self.dx = dx
@@ -57,14 +64,31 @@ class ReservoirProxySimulator:
         self.p_init = initial_pressure
         self.mu_w = water_viscosity
         self.mu_o = oil_viscosity
-        self.sw_init = sw_initial
-        self.sor = sor
+        if relperm_config is not None:
+            self.relperm_config = normalize_relperm_config(relperm_config)
+            self.sw_init = float(self.relperm_config["swc"])
+            self.sor = float(self.relperm_config["sor"])
+        else:
+            self.relperm_config = normalize_relperm_config(
+                {
+                    "model": "corey",
+                    "swc": float(sw_initial),
+                    "sor": float(sor),
+                    "krw_max": 0.65,
+                    "kro_max": 0.85,
+                    "nw": 2.0,
+                    "no": 2.0,
+                }
+            )
+            self.sw_init = float(sw_initial)
+            self.sor = float(sor)
+        self.top_depth = float(top_depth)
+        self.owc_depth = float(owc_depth) if owc_depth is not None else None
+        self.tops_2d = np.asarray(tops_2d, dtype=np.float64) if tops_2d is not None else None
 
     def _relperm(self, sw: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Computes Brooks-Corey relative permeabilities, total mobility, and water fractional flow."""
-        sw_eff = np.clip((sw - self.sw_init) / (1.0 - self.sw_init - self.sor + 1e-6), 0.0, 1.0)
-        krw = 0.65 * (sw_eff ** 2.0)
-        kro = 0.85 * ((1.0 - sw_eff) ** 2.0)
+        """Computes configured relative permeabilities (Corey/LET), total mobility, and water fractional flow."""
+        krw, kro = evaluate_relperm(sw, self.relperm_config)
         lam_w = krw / self.mu_w
         lam_o = kro / self.mu_o
         total_mob = lam_w + lam_o + 1e-9
@@ -91,6 +115,17 @@ class ReservoirProxySimulator:
         wells_config = wells or self.DEFAULT_WELLS
 
         sw = np.full((nz, ny, nx), self.sw_init, dtype=np.float64)
+        sw_max = np.full((nz, ny, nx), 1.0 - self.sor, dtype=np.float64)
+        if self.owc_depth is not None:
+            if self.tops_2d is not None and self.tops_2d.shape == (ny, nx):
+                tops_grid = self.tops_2d
+            else:
+                tops_grid = np.full((ny, nx), self.top_depth, dtype=np.float64)
+            k_mid = (np.arange(nz, dtype=np.float64) + 0.5) * self.dz
+            cell_depth = tops_grid[None, :, :] + k_mid[:, None, None]
+            in_aquifer = cell_depth >= self.owc_depth
+            sw = np.where(in_aquifer, 1.0, self.sw_init)
+            sw_max = np.where(in_aquifer, 1.0, 1.0 - self.sor)
         p = np.full((nz, ny, nx), self.p_init, dtype=np.float64)
 
         conv = 0.008527  # Darcy unit conversion (mD*m / (cP*bar) -> m3/day)
@@ -201,13 +236,28 @@ class ReservoirProxySimulator:
 
             A = sp.csr_matrix((vals, (rows, cols)), shape=(self.n_cells, self.n_cells))
             if self.n_cells > 4000:
+                p_prev = p.ravel()
                 m_inv = sp.diags(1.0 / np.maximum(diag, 1e-12), format="csr")
-                p_vec, info = spla.cg(A, rhs, x0=p.ravel(), M=m_inv, maxiter=500, **{_CG_TOL_KW: 1e-6})
-                if info != 0:
-                    p_vec = spla.spsolve(A, rhs)
+                p_vec, info = spla.cg(A, rhs, x0=p_prev, M=m_inv, maxiter=400, **{_CG_TOL_KW: 1e-4})
+                rhs_norm = max(float(np.linalg.norm(rhs)), 1e-12)
+                rel_res = (
+                    float(np.linalg.norm(A @ p_vec - rhs)) / rhs_norm
+                    if np.isfinite(p_vec).all()
+                    else float("inf")
+                )
+                if (info != 0 and rel_res > 5e-2) or not np.isfinite(p_vec).all():
+                    p_bi, _ = spla.bicgstab(A, rhs, x0=p_prev, M=m_inv, maxiter=300, **{_BICG_TOL_KW: 1e-4})
+                    if np.isfinite(p_bi).all():
+                        p_vec = p_bi
+                if not np.isfinite(p_vec).all():
+                    p_vec = p_prev
+                p_vec = np.clip(p_vec, 0.1, max(self.p_init, 100.0) * 4.0)
                 p = p_vec.reshape((nz, ny, nx))
             else:
-                p = spla.spsolve(A, rhs).reshape((nz, ny, nx))
+                p_vec = spla.spsolve(A, rhs)
+                if not np.isfinite(p_vec).all():
+                    p_vec = p.ravel()
+                p = np.clip(p_vec, 0.1, max(self.p_init, 100.0) * 4.0).reshape((nz, ny, nx))
 
             # Compute well flows from updated pressure field
             q_inj_cells = np.zeros((nz, ny, nx), dtype=np.float64)
@@ -282,7 +332,7 @@ class ReservoirProxySimulator:
                 net_water[:-1, :, :] -= qw_z
                 net_water[1:, :, :] += qw_z
 
-                sw = np.clip(sw + (sub_dt / cell_pv) * net_water, self.sw_init, 1.0 - self.sor)
+                sw = np.clip(sw + (sub_dt / cell_pv) * net_water, self.sw_init, sw_max)
 
             f_oil = sum(well_oil_rates[ws["name"]] for ws in well_specs if ws["type"] == "PROD")
             f_water = sum(well_water_rates[ws["name"]] for ws in well_specs if ws["type"] == "PROD")
