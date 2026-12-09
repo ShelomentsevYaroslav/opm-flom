@@ -136,8 +136,16 @@ function safePurge(plotId) {
   }
 }
 
+function escapePlotlyHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 function showPlotError(plotIds, message) {
   const colors = getPlotlyColors();
+  const safeMsg = escapePlotlyHtml(message);
   plotIds.forEach((pid) => {
     const el = document.getElementById(pid);
     if (!el) return;
@@ -153,7 +161,7 @@ function showPlotError(plotIds, message) {
         yaxis: { visible: false },
         annotations: [
           {
-            text: `Ошибка загрузки: ${message}`,
+            text: `Ошибка загрузки: ${safeMsg}`,
             xref: 'paper',
             yref: 'paper',
             x: 0.5,
@@ -197,6 +205,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   initTheme();
   initLandingCanvas();
   bindEvents();
+  updateDeckSourceUI();
   updateGridCalculation();
   updateContextualToolbar();
   updateLayerLabel();
@@ -244,7 +253,7 @@ function toggleTheme() {
   applyTheme(!isDarkTheme());
   const workspace = document.getElementById('workspace-view');
   if (workspace && !workspace.classList.contains('hidden')) {
-    refreshActiveTabView();
+    refreshActiveTabView({ themeOnly: true });
   }
 }
 
@@ -434,7 +443,9 @@ function returnToLanding() {
 // Help Modal
 // ==========================================
 
-function openHelpModal() {
+let lastHelpOpener = null;
+function openHelpModal(openerEl = null) {
+  lastHelpOpener = openerEl || document.activeElement;
   document.getElementById('help-modal').classList.remove('hidden');
   const closeBtn = document.getElementById('btn-help-close');
   if (closeBtn) closeBtn.focus();
@@ -442,6 +453,10 @@ function openHelpModal() {
 
 function closeHelpModal() {
   document.getElementById('help-modal').classList.add('hidden');
+  if (lastHelpOpener && typeof lastHelpOpener.focus === 'function') {
+    lastHelpOpener.focus();
+  }
+  lastHelpOpener = null;
 }
 
 // ==========================================
@@ -455,9 +470,9 @@ function bindEvents() {
   document.getElementById('btn-toggle-theme').addEventListener('click', toggleTheme);
   document.getElementById('btn-landing-theme').addEventListener('click', toggleTheme);
 
-  document.getElementById('btn-help').addEventListener('click', openHelpModal);
-  document.getElementById('btn-landing-help').addEventListener('click', openHelpModal);
-  document.getElementById('btn-landing-help-cta').addEventListener('click', openHelpModal);
+  document.getElementById('btn-help').addEventListener('click', (e) => openHelpModal(e.currentTarget));
+  document.getElementById('btn-landing-help').addEventListener('click', (e) => openHelpModal(e.currentTarget));
+  document.getElementById('btn-landing-help-cta').addEventListener('click', (e) => openHelpModal(e.currentTarget));
   document.getElementById('btn-help-close').addEventListener('click', closeHelpModal);
   document.getElementById('btn-help-ok').addEventListener('click', closeHelpModal);
   document.getElementById('help-modal').addEventListener('click', (e) => {
@@ -533,16 +548,39 @@ function bindEvents() {
     updateGridCalculation();
   });
 
+  ['upscale-fx', 'upscale-fy', 'upscale-fz', 'upscale-method'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('change', () => {
+        const exportBtn = document.getElementById('btn-export-upscaled-zip');
+        if (exportBtn) {
+          exportBtn.disabled = true;
+          exportBtn.classList.add('opacity-50');
+        }
+      });
+    }
+  });
+
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    btn.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const tabs = Array.from(document.querySelectorAll('.tab-btn'));
+      const curIdx = tabs.indexOf(btn);
+      if (curIdx < 0) return;
+      const nextIdx = e.key === 'ArrowRight' ? (curIdx + 1) % tabs.length : (curIdx - 1 + tabs.length) % tabs.length;
+      tabs[nextIdx].focus();
+      switchTab(tabs[nextIdx].dataset.tab);
+    });
   });
 
   document.getElementById('ensemble-selector').addEventListener('change', (e) => {
     if (e.target.value) selectEnsemble(e.target.value);
   });
   document.getElementById('active-model-select').addEventListener('change', (e) => {
+    abortTabRequests();
     state.activeModel = e.target.value;
-    state.upscaleResult = null;
+    resetUpscaleState();
     resetFileViewerState();
     refreshActiveTabView();
   });
@@ -741,6 +779,7 @@ function updateGridCalculation() {
 async function handleZipUpload(event) {
   const file = event.target.files?.[0];
   if (!file) return;
+  if (controllers.uploadUpscale) controllers.uploadUpscale.abort();
   const statusEl = document.getElementById('upload-status-card');
   const upBox = document.getElementById('upload-upscale-box');
   const pickBtn = document.getElementById('btn-pick-zip');
@@ -805,16 +844,26 @@ async function handleZipUpload(event) {
 
 async function handleUploadUpscale() {
   if (!state.uploadedDeck || !state.uploadedDeck.upload_id) return;
+  const reqUploadId = state.uploadedDeck.upload_id;
   const statusEl = document.getElementById('upload-status-card');
   const upBox = document.getElementById('upload-upscale-box');
   const btn = document.getElementById('btn-apply-upload-upscale');
+  const pickBtn = document.getElementById('btn-pick-zip');
 
-  const fx = Math.max(1, Math.min(8, parseInt(document.getElementById('upload-up-fx').value, 10) || 1));
-  const fy = Math.max(1, Math.min(8, parseInt(document.getElementById('upload-up-fy').value, 10) || 1));
-  const fz = Math.max(1, Math.min(8, parseInt(document.getElementById('upload-up-fz').value, 10) || 1));
+  const fxInput = document.getElementById('upload-up-fx');
+  const fyInput = document.getElementById('upload-up-fy');
+  const fzInput = document.getElementById('upload-up-fz');
+  const fx = Math.max(1, Math.min(8, parseInt(fxInput.value, 10) || 1));
+  const fy = Math.max(1, Math.min(8, parseInt(fyInput.value, 10) || 1));
+  const fz = Math.max(1, Math.min(8, parseInt(fzInput.value, 10) || 1));
+  fxInput.value = fx;
+  fyInput.value = fy;
+  fzInput.value = fz;
   const method = document.getElementById('upload-up-method').value;
 
+  const signal = nextSignal('uploadUpscale');
   btn.disabled = true;
+  if (pickBtn) pickBtn.disabled = true;
   btn.textContent = 'Укрупнение...';
   statusEl.textContent = `Выполняется апскейлинг (${fx}×${fy}×${fz})...`;
   statusEl.style.color = 'var(--text-secondary)';
@@ -824,13 +873,15 @@ async function handleUploadUpscale() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        upload_id: state.uploadedDeck.upload_id,
+        upload_id: reqUploadId,
         fx,
         fy,
         fz,
         method,
       }),
+      signal,
     });
+    if (signal.aborted || !state.uploadedDeck || state.uploadedDeck.upload_id !== reqUploadId) return;
     state.uploadedDeck = payload;
     const d = payload.dimens;
     const info = payload.upscaled_from || {};
@@ -842,11 +893,16 @@ async function handleUploadUpscale() {
     if (upBox) upBox.classList.add('hidden');
     updateGridCalculation();
   } catch (err) {
-    statusEl.textContent = `Ошибка апскейлинга: ${err.message}`;
-    statusEl.style.color = '#dc2626';
+    if (err.name !== 'AbortError') {
+      statusEl.textContent = `Ошибка апскейлинга: ${err.message}`;
+      statusEl.style.color = '#dc2626';
+    }
   } finally {
-    btn.disabled = false;
-    btn.textContent = 'Укрупнить модель';
+    if (controllers.uploadUpscale?.signal === signal) {
+      btn.disabled = false;
+      btn.textContent = 'Укрупнить модель';
+      if (pickBtn) pickBtn.disabled = false;
+    }
   }
 }
 
@@ -887,7 +943,8 @@ function isWorkspaceVisible() {
   return Boolean(ws && !ws.classList.contains('hidden'));
 }
 
-function refreshActiveTabView() {
+function refreshActiveTabView(opts = {}) {
+  const { themeOnly = false } = opts;
   if (!state.activeEnsemble || !isWorkspaceVisible()) return;
   if (state.activeTab === 'tab-3d') {
     render3DMesh();
@@ -904,11 +961,11 @@ function refreshActiveTabView() {
       state.upscaleResult.model_id === state.activeModel
     ) {
       renderUpscaleResult(state.upscaleResult);
-    } else {
+    } else if (!themeOnly) {
       runModelUpscaling();
     }
   } else if (state.activeTab === 'tab-files') {
-    loadFileList();
+    if (!themeOnly) loadFileList();
   }
 }
 
@@ -927,6 +984,19 @@ async function loadSystemInfo() {
   }
 }
 
+function resetUpscaleState() {
+  state.upscaleResult = null;
+  const exportBtn = document.getElementById('btn-export-upscaled-zip');
+  if (exportBtn) {
+    exportBtn.disabled = true;
+    exportBtn.classList.add('opacity-50');
+  }
+  ['upscale-kpi-grid', 'upscale-kpi-ratio', 'upscale-kpi-pv', 'upscale-kpi-time', 'upscale-kpi-mean', 'upscale-kpi-mape'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = '-';
+  });
+}
+
 function clearWorkspaceForEmptyEnsembles() {
   state.activeEnsemble = null;
   state.activeEnsembleMeta = null;
@@ -935,8 +1005,15 @@ function clearWorkspaceForEmptyEnsembles() {
   const modSel = document.getElementById('active-model-select');
   modSel.innerHTML = '';
   resetFileViewerState();
+  resetUpscaleState();
   ['plot-base-3d', 'plot-synth-3d', 'plot-base-2d', 'plot-synth-2d', 'plot-variograms', 'plot-crossplot', 'plot-flow-fopr', 'plot-flow-fwct', 'plot-upscale-fine', 'plot-upscale-coarse', 'plot-upscale-fopr', 'plot-upscale-fwct'].forEach(safePurge);
-  state.upscaleResult = null;
+  ['btn-download-model', 'btn-download-ensemble', 'btn-run-upscale', 'btn-copy-code', 'btn-download-single-file'].forEach((id) => {
+    const b = document.getElementById(id);
+    if (b) {
+      b.disabled = true;
+      b.classList.add('opacity-50');
+    }
+  });
 }
 
 async function loadEnsembles() {
@@ -976,6 +1053,7 @@ async function loadEnsembles() {
 }
 
 async function selectEnsemble(ensembleId) {
+  abortTabRequests();
   const signal = nextSignal('ensembleDetails');
   const prevEnsemble = state.activeEnsemble;
   try {
@@ -983,6 +1061,15 @@ async function selectEnsemble(ensembleId) {
     state.activeEnsemble = ensembleId;
     state.activeEnsembleMeta = details;
     resetFileViewerState();
+    resetUpscaleState();
+
+    ['btn-download-model', 'btn-download-ensemble', 'btn-run-upscale', 'btn-copy-code', 'btn-download-single-file'].forEach((id) => {
+      const b = document.getElementById(id);
+      if (b) {
+        b.disabled = false;
+        b.classList.remove('opacity-50');
+      }
+    });
 
     const dims = details.dimens || [15, 15, 6];
     state.maxLayers = Math.max(1, parseInt(dims[2], 10) || 1);
@@ -993,11 +1080,12 @@ async function selectEnsemble(ensembleId) {
       upLayerInput.max = state.maxLayers;
       if (parseInt(upLayerInput.value, 10) > state.maxLayers) upLayerInput.value = 1;
     }
-    state.upscaleResult = null;
-    const upExportBtn = document.getElementById('btn-export-upscaled-zip');
-    if (upExportBtn) {
-      upExportBtn.disabled = true;
-      upExportBtn.classList.add('opacity-50');
+    const isXzSection = parseInt(dims[1], 10) === 1 && parseInt(dims[2], 10) > 1;
+    const fySel = document.getElementById('upscale-fy');
+    const fzSel = document.getElementById('upscale-fz');
+    if (isXzSection && fySel && fzSel) {
+      fySel.value = '1';
+      if (fzSel.value === '1') fzSel.value = '2';
     }
 
     const dom = details.domain_m;
@@ -1175,6 +1263,7 @@ async function render3DMesh() {
     }
 
     const zAspect = synthData.nz === 1 ? 0.28 : 0.6;
+    const yAspect = synthData.ny === 1 ? 0.18 : 1.25;
     Plotly.newPlot('plot-synth-3d', traces, {
       paper_bgcolor: themeColors.paper,
       font: { family: themeColors.fontFamily, color: themeColors.text },
@@ -1182,7 +1271,7 @@ async function render3DMesh() {
       legend: { x: 0.01, y: 0.99, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
       scene: {
         aspectmode: 'manual',
-        aspectratio: { x: 1.25, y: 1.25, z: zAspect },
+        aspectratio: { x: 1.25, y: yAspect, z: zAspect },
         xaxis: { title: { text: 'X (м)', font: { color: themeColors.muted, size: 10 } }, gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
         yaxis: { title: { text: 'Y (м)', font: { color: themeColors.muted, size: 10 } }, gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
         zaxis: { title: { text: 'Глубина (м)', font: { color: themeColors.muted, size: 10 } }, autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 9 } },
@@ -1252,28 +1341,36 @@ async function renderReservoirViews() {
 
     const dx = (synthData.cell_size_m && synthData.cell_size_m.dx) || 50;
     const dy = (synthData.cell_size_m && synthData.cell_size_m.dy) || 50;
+    const dz = (synthData.cell_size_m && synthData.cell_size_m.dz) || 5;
+    const isXz = synthData.plane === 'xz';
     const xMeters = Array.from({ length: synthData.nx }, (_, i) => (i + 0.5) * dx);
-    const yMeters = Array.from({ length: synthData.ny }, (_, j) => (j + 0.5) * dy);
+    const yVals = isXz
+      ? Array.from({ length: synthData.nz }, (_, kIdx) => kIdx + 1)
+      : Array.from({ length: synthData.ny }, (_, j) => (j + 0.5) * dy);
 
-    document.getElementById('synth-stats-label').textContent =
-      `Слой ${synthData.layer_k}/${synthData.nz} | min: ${synthData.min.toFixed(3)} | max: ${synthData.max.toFixed(3)}`;
+    document.getElementById('synth-stats-label').textContent = isXz
+      ? `Разрез X–Z (J=1, слои 1..${synthData.nz}) | min: ${synthData.min.toFixed(3)} | max: ${synthData.max.toFixed(3)}`
+      : `Слой ${synthData.layer_k}/${synthData.nz} | min: ${synthData.min.toFixed(3)} | max: ${synthData.max.toFixed(3)}`;
 
     const traces = [
       {
         x: xMeters,
-        y: yMeters,
+        y: yVals,
         z: synthData.data,
         type: 'heatmap',
         colorscale: themeColors.colorscale,
         zmin: synthData.min,
-        zmax: synthData.max,
+        zmax: synthData.max > synthData.min ? synthData.max : synthData.min + 1e-6,
         colorbar: { thickness: 12, len: 0.85, tickfont: { color: themeColors.muted, size: 10 } },
-        hovertemplate: 'X:%{x:.0f}м Y:%{y:.0f}м<br>Значение: %{z:.4f}<extra></extra>',
+        hovertemplate: isXz
+          ? 'X:%{x:.0f}м Слой K:%{y}<br>Значение: %{z:.4f}<extra></extra>'
+          : 'X:%{x:.0f}м Y:%{y:.0f}м<br>Значение: %{z:.4f}<extra></extra>',
       },
     ];
 
     const wells = synthData.wells || [];
     const wellAnnotations = [];
+    const wellY = (w) => (isXz ? ((w.k1 + w.k2) * 0.5 + 1) : ((w.j + 0.5) * dy));
     const inj = wells.filter((w) => w.type === 'INJ');
     const prod = wells.filter((w) => w.type !== 'INJ');
     if (inj.length > 0) {
@@ -1282,9 +1379,9 @@ async function renderReservoirViews() {
         mode: 'markers',
         name: 'Нагнетательные',
         x: inj.map((w) => (w.i + 0.5) * dx),
-        y: inj.map((w) => (w.j + 0.5) * dy),
-        text: inj.map((w) => w.name),
-        hovertemplate: 'Нагнетательная %{text}<br>X:%{x:.0f}м Y:%{y:.0f}м<extra></extra>',
+        y: inj.map(wellY),
+        text: inj.map((w) => escapePlotlyHtml(w.name)),
+        hovertemplate: isXz ? 'Нагнетательная %{text}<br>X:%{x:.0f}м K:%{y:.1f}<extra></extra>' : 'Нагнетательная %{text}<br>X:%{x:.0f}м Y:%{y:.0f}м<extra></extra>',
         marker: { size: 10, symbol: 'triangle-up', color: '#2563eb', line: { color: '#ffffff', width: 1.5 } },
       });
     }
@@ -1294,9 +1391,9 @@ async function renderReservoirViews() {
         mode: 'markers',
         name: 'Добывающие',
         x: prod.map((w) => (w.i + 0.5) * dx),
-        y: prod.map((w) => (w.j + 0.5) * dy),
-        text: prod.map((w) => w.name),
-        hovertemplate: 'Добывающая %{text}<br>X:%{x:.0f}м Y:%{y:.0f}м<extra></extra>',
+        y: prod.map(wellY),
+        text: prod.map((w) => escapePlotlyHtml(w.name)),
+        hovertemplate: isXz ? 'Добывающая %{text}<br>X:%{x:.0f}м K:%{y:.1f}<extra></extra>' : 'Добывающая %{text}<br>X:%{x:.0f}м Y:%{y:.0f}м<extra></extra>',
         marker: { size: 10, symbol: 'circle', color: '#dc2626', line: { color: '#ffffff', width: 1.5 } },
       });
     }
@@ -1304,15 +1401,19 @@ async function renderReservoirViews() {
     wells.forEach((w) => {
       wellAnnotations.push({
         x: (w.i + 0.5) * dx,
-        y: (w.j + 0.5) * dy,
+        y: wellY(w),
         yshift: 14,
-        text: w.name,
+        text: escapePlotlyHtml(w.name),
         showarrow: false,
         font: { family: themeColors.fontFamily, size: 10, color: '#ffffff' },
         bgcolor: w.type === 'INJ' ? 'rgba(37, 99, 235, 0.86)' : 'rgba(220, 38, 38, 0.86)',
         borderpad: 2,
       });
     });
+
+    const yAxisCfg = isXz
+      ? { title: `Слой K (dz≈${dz.toFixed(1)} м)`, autorange: 'reversed', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } }
+      : { title: 'Y (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 }, scaleanchor: 'x' };
 
     Plotly.newPlot('plot-synth-2d', traces, {
       paper_bgcolor: themeColors.paper,
@@ -1322,7 +1423,7 @@ async function renderReservoirViews() {
       legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
       annotations: wellAnnotations,
       xaxis: { title: 'X (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
-      yaxis: { title: 'Y (м)', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 }, scaleanchor: 'x' },
+      yaxis: yAxisCfg,
     }, { responsive: true, displayModeBar: false });
   } catch (err) {
     if (err.name !== 'AbortError') {
@@ -1612,7 +1713,7 @@ async function renderFlowCurves() {
 async function runModelUpscaling() {
   const ensId = state.activeEnsemble;
   const modId = state.activeModel;
-  if (!ensId || !modId || state.isUpscaling) return;
+  if (!ensId || !modId) return;
 
   const fx = parseInt(document.getElementById('upscale-fx').value, 10) || 2;
   const fy = parseInt(document.getElementById('upscale-fy').value, 10) || 2;
@@ -1624,10 +1725,14 @@ async function runModelUpscaling() {
 
   const runBtn = document.getElementById('btn-run-upscale');
   const exportBtn = document.getElementById('btn-export-upscaled-zip');
+  const signal = nextSignal('upscale');
   state.isUpscaling = true;
   runBtn.disabled = true;
   runBtn.textContent = 'Расчёт...';
-  const signal = nextSignal('upscale');
+  if (exportBtn) {
+    exportBtn.disabled = true;
+    exportBtn.classList.add('opacity-50');
+  }
 
   try {
     const data = await fetchJson('api/upscale-model', {
@@ -1646,6 +1751,15 @@ async function runModelUpscaling() {
       }),
       signal,
     });
+    if (
+      signal.aborted ||
+      controllers.upscale?.signal !== signal ||
+      state.activeEnsemble !== ensId ||
+      state.activeModel !== modId
+    ) {
+      return;
+    }
+    data.requested_factors = { fx, fy, fz };
     state.upscaleResult = data;
     renderUpscaleResult(data);
     if (exportBtn) {
@@ -1653,14 +1767,17 @@ async function runModelUpscaling() {
       exportBtn.classList.remove('opacity-50');
     }
   } catch (err) {
-    if (err.name !== 'AbortError') {
+    if (err.name !== 'AbortError' && controllers.upscale?.signal === signal) {
       console.error('Upscaling failed', err);
+      resetUpscaleState();
       showPlotError(['plot-upscale-fine', 'plot-upscale-coarse', 'plot-upscale-fopr', 'plot-upscale-fwct'], err.message);
     }
   } finally {
-    state.isUpscaling = false;
-    runBtn.disabled = false;
-    runBtn.textContent = 'Выполнить апскейлинг';
+    if (controllers.upscale?.signal === signal) {
+      state.isUpscaling = false;
+      runBtn.disabled = false;
+      runBtn.textContent = 'Выполнить апскейлинг';
+    }
   }
 }
 
@@ -1669,6 +1786,7 @@ function renderUpscaleResult(data) {
   const fd = data.fine_dimens;
   const cd = data.coarse_dimens;
   const m = data.metrics || {};
+  const isXz = data.plane === 'xz';
 
   document.getElementById('upscale-kpi-grid').textContent =
     `${fd[0]}×${fd[1]}×${fd[2]} → ${cd[0]}×${cd[1]}×${cd[2]}`;
@@ -1686,29 +1804,31 @@ function renderUpscaleResult(data) {
 
   const fc = data.flow_comparison;
   document.getElementById('upscale-kpi-mape').textContent = fc
-    ? `${fc.fopr_mape_pct}% (FWCT Δ=${fc.fwct_mae_pct}%)`
+    ? `${fc.fopr_mape_pct}% (FWCT Δ=${fc.fwct_mae_pct} п.п.)`
     : '-';
 
-  document.getElementById('upscale-title-fine').textContent =
-    `Исходная (${fd[0]}×${fd[1]}×${fd[2]}, слой K=${data.layer_k_fine}, ${data.property_name})`;
-  document.getElementById('upscale-title-coarse').textContent =
-    `Укрупнённая (${cd[0]}×${cd[1]}×${cd[2]}, слой K=${data.layer_k_coarse}, ${data.method_label})`;
+  document.getElementById('upscale-title-fine').textContent = isXz
+    ? `Исходный разрез X–Z (${fd[0]}×${fd[1]}×${fd[2]}, ${data.property_name})`
+    : `Исходная (${fd[0]}×${fd[1]}×${fd[2]}, слой K=${data.layer_k_fine}, ${data.property_name})`;
+  document.getElementById('upscale-title-coarse').textContent = isXz
+    ? `Укрупнённый разрез X–Z (${cd[0]}×${cd[1]}×${cd[2]}, ${data.method_label})`
+    : `Укрупнённая (${cd[0]}×${cd[1]}×${cd[2]}, слой K=${data.layer_k_coarse}, ${data.method_label})`;
 
   const fineVals = (data.fine_slice || []).flat();
   const coarseVals = (data.coarse_slice || []).flat();
   const allVals = fineVals.concat(coarseVals).filter((v) => Number.isFinite(v));
-  const zMin = allVals.length ? Math.min(...allVals) : 0;
-  const zMax = allVals.length ? Math.max(...allVals) : 1;
+  const [zMin, zMaxRaw] = safeMinMax(allVals);
+  const zMax = zMaxRaw > zMin ? zMaxRaw : zMin + 1e-6;
   const colorscale = (data.property_name === 'PORO' || data.property_name === 'NTG') ? 'Viridis' : 'YlGnBu';
 
-  const hmLayout = {
+  const makeHmLayout = () => ({
     paper_bgcolor: themeColors.paper,
     plot_bgcolor: themeColors.plot,
     font: { family: themeColors.fontFamily, color: themeColors.text },
     margin: { t: 10, b: 36, l: 42, r: 14 },
     xaxis: { title: 'I', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
-    yaxis: { title: 'J', gridcolor: themeColors.grid, autorange: 'reversed', tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
-  };
+    yaxis: { title: isXz ? 'Слой K' : 'J', gridcolor: themeColors.grid, autorange: 'reversed', tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+  });
 
   Plotly.newPlot('plot-upscale-fine', [{
     z: data.fine_slice,
@@ -1717,7 +1837,7 @@ function renderUpscaleResult(data) {
     zmin: zMin,
     zmax: zMax,
     colorbar: { thickness: 12, tickfont: { color: themeColors.muted, size: 10 } },
-  }], hmLayout, { responsive: true, displayModeBar: false });
+  }], makeHmLayout(), { responsive: true, displayModeBar: false });
 
   Plotly.newPlot('plot-upscale-coarse', [{
     z: data.coarse_slice,
@@ -1726,9 +1846,10 @@ function renderUpscaleResult(data) {
     zmin: zMin,
     zmax: zMax,
     colorbar: { thickness: 12, tickfont: { color: themeColors.muted, size: 10 } },
-  }], hmLayout, { responsive: true, displayModeBar: false });
+  }], makeHmLayout(), { responsive: true, displayModeBar: false });
 
   if (fc) {
+    const methodCaption = data.method_label || data.method;
     Plotly.newPlot('plot-upscale-fopr', [
       {
         x: fc.time_days,
@@ -1741,7 +1862,7 @@ function renderUpscaleResult(data) {
       {
         x: fc.time_days,
         y: fc.coarse.FOPR,
-        name: `Укрупнённая (${data.method})`,
+        name: `Укрупнённая (${methodCaption})`,
         mode: 'lines+markers',
         line: { color: '#2563eb', width: 2.5 },
         marker: { size: 5 },
@@ -1768,7 +1889,7 @@ function renderUpscaleResult(data) {
       {
         x: fc.time_days,
         y: fc.coarse.FWCT.map((v) => v * 100),
-        name: `Укрупнённая (${data.method})`,
+        name: `Укрупнённая (${methodCaption})`,
         mode: 'lines+markers',
         line: { color: '#10b981', width: 2.5 },
         marker: { size: 5 },
@@ -1786,18 +1907,16 @@ function renderUpscaleResult(data) {
 }
 
 function exportUpscaledZip() {
-  if (!state.activeEnsemble || !state.activeModel) return;
-  const fx = document.getElementById('upscale-fx').value || '2';
-  const fy = document.getElementById('upscale-fy').value || '2';
-  const fz = document.getElementById('upscale-fz').value || '1';
-  const method = document.getElementById('upscale-method').value || 'cardwell_parsons';
+  if (!state.upscaleResult) return;
+  const r = state.upscaleResult;
+  const rf = r.requested_factors || {};
   const qs = new URLSearchParams({
-    ensemble_id: state.activeEnsemble,
-    model_id: state.activeModel,
-    fx,
-    fy,
-    fz,
-    method,
+    ensemble_id: r.ensemble_id,
+    model_id: r.model_id,
+    fx: String(rf.fx || 2),
+    fy: String(rf.fy || 2),
+    fz: String(rf.fz || 1),
+    method: r.method || 'cardwell_parsons',
   });
   downloadFromApi(`api/export-upscaled-zip?${qs.toString()}`);
 }

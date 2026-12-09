@@ -23,7 +23,7 @@
   --tab-bg: #f4f4f5;
   --tab-active-bg: #ffffff;
   --tab-active-text: #09090b;
-  --tab-text: #71717a;
+  --tab-text: #52525b;
   --input-bg: #ffffff;
   --grid-line: #f4f4f5;
   --zero-line: #e4e4e7;
@@ -54,7 +54,7 @@ html.dark {
   --tab-bg: #141418;
   --tab-active-bg: #27272a;
   --tab-active-text: #ffffff;
-  --tab-text: #71717a;
+  --tab-text: #a1a1aa;
   --input-bg: #121215;
   --grid-line: #18181c;
   --zero-line: #27272a;

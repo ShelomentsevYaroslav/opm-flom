@@ -238,7 +238,8 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
             tmp_up = tmp_out / "_uploads"
             with patch.object(webapp, "OUTPUT_DIR", tmp_out), \
                  patch.object(webapp, "UPLOADS_DIR", tmp_up), \
-                 patch.object(webapp, "GENERATE_COOLDOWN_SEC", 0.0):
+                 patch.object(webapp, "GENERATE_COOLDOWN_SEC", 0.0), \
+                 patch.object(webapp, "UPSCALE_COOLDOWN_SEC", 0.0):
                 webapp._rate_limit_last.clear()
                 with TestClient(webapp.app) as client:
                     # 1. Docs hidden & root HTML/assets served cleanly
@@ -374,7 +375,23 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
                         self.assertEqual(um_json["method"], m_name)
                         self.assertLess(um_json["metrics"]["pv_rel_error_pct"], 1e-4)
                         self.assertIsNotNone(um_json["flow_comparison"])
+                        self.assertGreaterEqual(um_json["flow_comparison"]["fwct_mae_pct"], 0.0)
+                        self.assertLessEqual(um_json["flow_comparison"]["fwct_mae_pct"], 100.0)
                         json.dumps(um_json, allow_nan=False)
+
+                    self.assertEqual(
+                        client.post(
+                            "/api/upscale-model",
+                            json={"ensemble_id": eid, "model_id": "SYNTH_001", "fx": 1, "fy": 1, "fz": 1, "method": "flow_based"},
+                        ).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.get(
+                            f"/api/export-upscaled-zip?ensemble_id={eid}&model_id=SYNTH_001&fx=1&fy=1&fz=1&method=flow_based"
+                        ).status_code,
+                        400,
+                    )
 
                     up_zip = client.get(
                         f"/api/export-upscaled-zip?ensemble_id={eid}&model_id=SYNTH_001&fx=2&fy=2&fz=1&method=flow_based"
@@ -535,7 +552,7 @@ END
             self.assertAlmostEqual(float(loaded["properties"]["PERMX"].mean()), 300.0, places=3)
 
             parsed = parse_deck_simulation_params(deck_path)
-            self.assertAlmostEqual(parsed["dx"], 10.0, places=3)
+            self.assertAlmostEqual(parsed["dx"], 10.2, places=3)
             self.assertAlmostEqual(parsed["dy"], 166.3, places=3)
             self.assertAlmostEqual(parsed["dz"], 10.0, places=3)
             self.assertAlmostEqual(parsed["oil_density"], 849.85, delta=1.0)
@@ -633,7 +650,7 @@ END
 
             parsed = parse_deck_simulation_params(deck_path)
             self.assertAlmostEqual(parsed["dx"], 30.0, places=3)
-            self.assertAlmostEqual(parsed["dy"], 12.0, places=3)
+            self.assertAlmostEqual(parsed["dy"], 289.0 / 9.0, places=3)
             self.assertAlmostEqual(parsed["dz"], 5.0, places=3)
             self.assertAlmostEqual(parsed["oil_density"], 849.85, delta=1.0)
             self.assertEqual(len(parsed["wells"]), 1)
@@ -659,7 +676,8 @@ END
             tmp_up = tmp_out / "_uploads"
             with patch.object(webapp, "OUTPUT_DIR", tmp_out), \
                  patch.object(webapp, "UPLOADS_DIR", tmp_up), \
-                 patch.object(webapp, "GENERATE_COOLDOWN_SEC", 0.0):
+                 patch.object(webapp, "GENERATE_COOLDOWN_SEC", 0.0), \
+                 patch.object(webapp, "UPSCALE_COOLDOWN_SEC", 0.0):
                 webapp._rate_limit_last.clear()
                 with TestClient(webapp.app) as client:
                     resp = client.post(
@@ -692,10 +710,13 @@ END
         self.assertTrue(spe9_sim["has_gas"])
         self.assertAlmostEqual(spe9_sim["dx"], 91.44, delta=0.1)
         self.assertAlmostEqual(spe9_sim["dy"], 91.44, delta=0.1)
-        self.assertAlmostEqual(spe9_sim["dz"], 5.486, delta=0.2)
+        self.assertAlmostEqual(spe9_sim["dz"], 7.295, delta=0.15)
         self.assertAlmostEqual(spe9_sim["oil_density"], 720.83, delta=2.0)
         self.assertAlmostEqual(spe9_sim["initial_pressure"], 248.21, delta=1.5)
         self.assertEqual(len(spe9_sim["wells"]), 26)
+        produ_wells = [w for w in spe9_sim["wells"] if w["name"].startswith("PRODU")]
+        self.assertGreater(len(produ_wells), 10)
+        self.assertAlmostEqual(produ_wells[0]["bhp"], 68.95, delta=0.2)
 
         # SPE10 Model 1: 100x1x20 FIELD deck
         spe10_loaded = DeckParser.load_reservoir_model(spe10_path)
@@ -707,6 +728,7 @@ END
         self.assertEqual(spe10_sim["units"], "FIELD")
         self.assertAlmostEqual(spe10_sim["dx"], 7.62, delta=0.05)
         self.assertAlmostEqual(spe10_sim["dz"], 0.762, delta=0.05)
+        self.assertAlmostEqual(spe10_sim["initial_pressure"], 6.895, delta=0.2)
         self.assertEqual(len(spe10_sim["wells"]), 2)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -715,6 +737,8 @@ END
                 mode="deck", n_models=1, output_dir=out9, run_simulation=True
             )
             self.assertTrue(res9["success"])
+            self.assertEqual(res9["models"][0]["qc"]["status"], "PASS")
+            self.assertGreater(res9["models"][0]["qc"]["metrics"]["petro_corr_r"], 0.70)
             self.assertTrue((out9 / "SYNTH_001" / "SYNTH_001.DATA").is_file())
             with np.load(res9["npz_dataset"]) as npz9:
                 self.assertTrue(np.isfinite(npz9["fopr"]).all())
@@ -727,6 +751,90 @@ END
             self.assertTrue((out10 / "SYNTH_001" / "SYNTH_001.DATA").is_file())
             with np.load(res10["npz_dataset"]) as npz10:
                 self.assertTrue(np.isfinite(npz10["fopr"]).all())
+
+    def test_adversarial_parser_and_deck_edge_cases(self):
+        from engine.deck_builder import _expand_numeric_array, _parse_finite_float
+
+        self.assertIsNone(_parse_finite_float("NaN"))
+        self.assertIsNone(_parse_finite_float("inf"))
+        self.assertAlmostEqual(_parse_finite_float("1.5D+2"), 150.0, places=6)
+        self.assertEqual(_expand_numeric_array(["10.0", "NaN", "inf", "20.0"]), [10.0, 20.0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            grid_dir = root / "grid"
+            grid_dir.mkdir()
+            (grid_dir / "nested_poro.inc").write_text("PORO\n 16*0.24 /\n", encoding="utf-8")
+            (grid_dir / "perm.inc").write_text(
+                "INCLUDE\n 'grid/nested_poro.inc' /\n"
+                "PERMX\n 16*100.0 /\n"
+                "COPY\n PERMX PERMY /\n/\n"
+                "BOX\n 1 2 1 2 1 1 /\n"
+                "EQUALS\n PERMY 250.0 /\n/\n"
+                "ENDBOX\n"
+                "MULTIPLY\n PERMZ 0.2 /\n/\n",
+                encoding="utf-8",
+            )
+            # Duplicate INCLUDE 50x + unquoted INCLUDE path + slash inside comments + unquoted well names
+            dup_includes = "\n".join(["INCLUDE\n grid/perm.inc /"] * 50)
+            master_txt = (
+                "RUNSPEC\nDIMENS\n 4 2 2 /\nMETRIC\n"
+                "GRID\n"
+                "-- Comment with / and PERMX\n"
+                "DX\n 16*50.0 /\nDY\n 16*50.0 /\nDZ\n 16*5.0 /\n"
+                + dup_includes + "\n"
+                "SOLUTION\nEQUIL\n 2000 220 /\n"
+                "SCHEDULE\n"
+                "WELSPECS\n"
+                " INJ1 G 1 1 2000 WATER /\n"
+                " PROD1 G 4 2 2000 OIL /\n"
+                "/\n"
+                "COMPDAT\n"
+                " INJ1 1 1 1 2 OPEN 1* 1* 0.1 /\n"
+                " PROD1 4 2 1 2 OPEN 1* 1* 0.1 /\n"
+                "/\n"
+                "WCONINJE\n"
+                " INJ1 WATER OPEN BHP 1* 1* 260.0 /\n"
+                "/\n"
+                "WCONHIST\n"
+                " PROD1 OPEN ORAT 50.0 /\n"
+                "/\n"
+                "WCONPROD\n"
+                " PROD1 OPEN BHP 1* 1* 1* 1* 1* 140.0 /\n"
+                "/\n"
+                "END\n"
+            )
+            deck_path = root / "TEST_EDGE.DATA"
+            deck_path.write_text(master_txt, encoding="utf-8")
+
+            loaded = DeckParser.load_reservoir_model(deck_path)
+            self.assertEqual(loaded["dimens"], (4, 2, 2))
+            self.assertAlmostEqual(float(loaded["properties"]["PORO"].mean()), 0.24, places=6)
+            self.assertAlmostEqual(float(loaded["properties"]["PERMX"].mean()), 100.0, places=6)
+            # Box 1..2, 1..2, 1..1 overridden to 250.0 while layer k=1 stays 100.0
+            self.assertAlmostEqual(float(loaded["properties"]["PERMY"][0, 0, 0]), 250.0, places=6)
+            self.assertAlmostEqual(float(loaded["properties"]["PERMY"][1, 0, 0]), 100.0, places=6)
+
+            sim_params = parse_deck_simulation_params(deck_path)
+            by_name = {w["name"]: w for w in sim_params["wells"]}
+            self.assertEqual(by_name["INJ1"]["type"], "INJ")
+            self.assertAlmostEqual(by_name["INJ1"]["bhp"], 260.0, places=3)
+            self.assertEqual(by_name["PROD1"]["type"], "PROD")
+            self.assertAlmostEqual(by_name["PROD1"]["bhp"], 140.0, places=3)
+
+            out_edge = root / "out_edge"
+            gen_res = SyntheticDataGenerator(deck_path).generate_ensemble(
+                mode="deck", n_models=1, output_dir=out_edge, run_simulation=True
+            )
+            self.assertTrue(gen_res["success"])
+            out_data = (out_edge / "SYNTH_001" / "SYNTH_001.DATA").read_text(encoding="utf-8")
+            self.assertIn("-- Comment with / and PERMX", out_data)
+            self.assertIn("LIBRARY_OF_MODULS/SYNTH_001_PERMX.inc", out_data)
+            self.assertLess(out_data.index("SYNTH_001_PERMX.inc"), out_data.index("SOLUTION"))
+            poro_inc_out = out_edge / "SYNTH_001" / "grid" / "nested_poro.inc"
+            self.assertTrue(poro_inc_out.is_file())
+            _, realized_poro = DeckParser.parse_include_array(poro_inc_out, expected_size=16)
+            self.assertFalse(np.allclose(realized_poro, 0.24))
 
     def test_run_py_env_port_validation(self):
         import run as app_run
@@ -805,6 +913,112 @@ class TestUpscaling(unittest.TestCase):
         remapped = ReservoirUpscaler.remap_wells(wells, (nx, ny, nz), res["partitions"])
         self.assertEqual((remapped[0]["i"], remapped[0]["j"]), (11, 12))
         self.assertEqual((remapped[0]["k1"], remapped[0]["k2"]), (1, 7))
+
+    def test_adversarial_upscaling_physics_and_limits(self):
+        # Full-tensor flow-based upscaling handles anisotropic PERMX/PERMY/PERMZ & NaN/Inf cleanly
+        kx = np.full((3, 3, 3), 200.0, dtype=np.float64)
+        ky = np.full((3, 3, 3), 50.0, dtype=np.float64)
+        kz = np.full((3, 3, 3), 5.0, dtype=np.float64)
+        kz[1, :, :] = 0.05  # tight vertical baffle in middle layer
+        kx[0, 0, 0] = np.nan
+        kx[0, 0, 1] = np.inf
+        props = {
+            "PORO": np.full((3, 3, 3), 0.20, dtype=np.float64),
+            "PERMX": kx,
+            "PERMY": ky,
+            "PERMZ": kz,
+        }
+        res = ReservoirUpscaler.upscale_properties(props, (3, 3, 3), "flow_based", (50.0, 50.0, 5.0))
+        eff_x = float(res["properties"]["PERMX"][0, 0, 0])
+        eff_y = float(res["properties"]["PERMY"][0, 0, 0])
+        eff_z = float(res["properties"]["PERMZ"][0, 0, 0])
+        self.assertTrue(np.isfinite(eff_x) and np.isfinite(eff_y) and np.isfinite(eff_z))
+        self.assertGreater(eff_x, eff_y)
+        self.assertLess(eff_z, 1.0)
+
+        # Invalid cell dimensions raise ValueError
+        with self.assertRaises(ValueError):
+            ReservoirUpscaler.upscale_properties(props, (2, 2, 2), "harmonic", (50.0, 0.0, 5.0))
+
+        # Flow-based coarse block cap (MAX_FLOW_COARSE_CELLS = 4000) raises ValueError
+        large_props = {
+            "PORO": np.full((10, 62, 62), 0.2, dtype=np.float64),
+            "PERMX": np.full((10, 62, 62), 100.0, dtype=np.float64),
+        }
+        with self.assertRaises(ValueError):
+            ReservoirUpscaler.upscale_properties(large_props, (2, 2, 2), "flow_based", (25.0, 25.0, 2.0))
+        # Analytical succeeds on the same grid (31 * 31 * 5 = 4805 coarse cells)
+        res_geo = ReservoirUpscaler.upscale_properties(large_props, (2, 2, 2), "geometric", (25.0, 25.0, 2.0))
+        self.assertEqual(res_geo["coarse_dimens"], (31, 31, 5))
+
+    def test_adversarial_upscale_api_guards_xz_and_ratelimit(self):
+        from fastapi.testclient import TestClient
+        import web.app as webapp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_out = Path(tmpdir) / "output"
+            tmp_up = tmp_out / "_uploads"
+            with patch.object(webapp, "OUTPUT_DIR", tmp_out), \
+                 patch.object(webapp, "UPLOADS_DIR", tmp_up), \
+                 patch.object(webapp, "GENERATE_COOLDOWN_SEC", 0.0), \
+                 patch.object(webapp, "UPSCALE_COOLDOWN_SEC", 5.0):
+                webapp._rate_limit_last.clear()
+                with TestClient(webapp.app) as client:
+                    # Invalid IDs blocked across upscale endpoints
+                    self.assertEqual(
+                        client.post("/api/upscale-model", json={"ensemble_id": "..", "model_id": "SYNTH_001", "fx": 2, "fy": 2, "fz": 1}).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.post("/api/upscale-upload", json={"upload_id": "../bad", "fx": 2, "fy": 2, "fz": 1}).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.get("/api/export-upscaled-zip?ensemble_id=..&model_id=SYNTH_001&fx=2&fy=2&fz=1").status_code,
+                        400,
+                    )
+
+                    # SPE10 (100x1x20) triggers X-Z slice orientation on model-slice and upscale-model
+                    spe10_gen = client.post(
+                        "/api/generate",
+                        json={"mode": "deck", "deck_source": "spe10_model1", "n_models": 1},
+                    )
+                    self.assertEqual(spe10_gen.status_code, 200)
+                    spe10_eid = spe10_gen.json()["ensemble_id"]
+
+                    sl = client.get(f"/api/model-slice?ensemble_id={spe10_eid}&model_id=SYNTH_001&property_name=PERMX&layer_k=1")
+                    self.assertEqual(sl.status_code, 200)
+                    self.assertEqual(sl.json().get("plane"), "xz")
+
+                    webapp._rate_limit_last.clear()
+                    up1 = client.post(
+                        "/api/upscale-model",
+                        json={"ensemble_id": spe10_eid, "model_id": "SYNTH_001", "fx": 5, "fy": 1, "fz": 2, "method": "flow_based"},
+                    )
+                    self.assertEqual(up1.status_code, 200)
+                    self.assertEqual(up1.json().get("plane"), "xz")
+
+                    # Second rapid call triggers 429 rate limit
+                    up2 = client.post(
+                        "/api/upscale-model",
+                        json={"ensemble_id": spe10_eid, "model_id": "SYNTH_001", "fx": 5, "fy": 1, "fz": 2, "method": "harmonic"},
+                    )
+                    self.assertEqual(up2.status_code, 429)
+
+                    # Tampered upload_meta.json without requires_upscaling must still fail closed on dimens > 20,000
+                    fake_uid = "deadbeefdeadbeef"
+                    fake_dir = tmp_up / fake_uid
+                    fake_dir.mkdir(parents=True, exist_ok=True)
+                    (fake_dir / "BIG.DATA").write_text("RUNSPEC\nDIMENS\n 25 25 40 /\nEND\n", encoding="utf-8")
+                    (fake_dir / "upload_meta.json").write_text(
+                        json.dumps({"upload_id": fake_uid, "master_rel_path": "BIG.DATA", "dimens": [25, 25, 40]}),
+                        encoding="utf-8",
+                    )
+                    gen_blocked = client.post(
+                        "/api/generate",
+                        json={"mode": "deck", "deck_source": "upload", "upload_id": fake_uid, "n_models": 1},
+                    )
+                    self.assertEqual(gen_blocked.status_code, 400)
 
 
 if __name__ == "__main__":

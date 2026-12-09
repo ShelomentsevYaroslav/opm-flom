@@ -5,6 +5,8 @@ for SynthFlowGen.
 
 from __future__ import annotations
 
+import fnmatch
+import math
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -173,6 +175,14 @@ def _expand_record_tokens(tokens: List[str], max_total: int = 256) -> List[Optio
     return expanded
 
 
+def _parse_finite_float(tok: str) -> Optional[float]:
+    try:
+        val = float(tok.strip().replace("D", "E").replace("d", "e"))
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
+
+
 def _expand_numeric_array(tokens: List[str], max_total: int = MAX_PARSE_EXPANDED) -> List[float]:
     """Expand numeric Eclipse array tokens safely within a strict memory ceiling."""
     vals: List[float] = []
@@ -188,35 +198,56 @@ def _expand_numeric_array(tokens: List[str], max_total: int = MAX_PARSE_EXPANDED
                 cnt = min(cnt, remaining)
             val_str = m.group(2).strip()
             if val_str:
-                try:
-                    v = float(val_str)
+                v = _parse_finite_float(val_str)
+                if v is not None:
                     vals.extend([v] * cnt)
-                except ValueError:
-                    continue
             if len(vals) >= max_total:
                 break
         else:
             if len(vals) >= max_total:
                 break
-            try:
-                vals.append(float(t))
-            except ValueError:
-                continue
+            v = _parse_finite_float(t)
+            if v is not None:
+                vals.append(v)
     return vals
 
 
-def _extract_all_keyword_blocks(clean_text: str, keyword: str) -> List[str]:
-    """Return all text blocks immediately after standalone Eclipse keyword up to next keyword (>=2 chars) or EOF."""
-    pattern = re.compile(
-        rf"(?im)^\s*{re.escape(keyword)}\b[^\n]*\n(.*?)(?=^\s*[A-Z]{{2,}}[A-Z0-9_]*\b|\Z)",
-        re.DOTALL,
-    )
-    return [m.group(1) for m in pattern.finditer(clean_text)]
+def _extract_all_keyword_blocks(
+    clean_text: str,
+    keyword: str,
+    multi_record: bool = False,
+) -> List[str]:
+    """
+    Extract all standalone keyword blocks cleanly using Eclipse '/' termination
+    (supporting unquoted names inside WELSPECS/COMPDAT/WCONPROD/WCONINJE)
+    or structural stop keywords when trailing '/' is omitted.
+    """
+    header_pat = re.compile(rf"(?im)^\s*{re.escape(keyword)}\s*\n")
+    blocks: List[str] = []
+    for m in header_pat.finditer(clean_text):
+        start = m.end()
+        if multi_record:
+            _, end_pos = DeckParser._scan_block_records_streaming(
+                clean_text, start, stop_keywords=DeckParser.BLOCK_STOP_KEYWORDS
+            )
+            blocks.append(clean_text[start:end_pos])
+        else:
+            stop_pos = len(clean_text)
+            for tm in re.finditer(r"'[^']*'|/|[^\s,/]+", clean_text[start:]):
+                tok = tm.group(0)
+                if tok == "/":
+                    stop_pos = start + tm.end()
+                    break
+                if not tok.startswith("'") and tok.upper() in DeckParser.BLOCK_STOP_KEYWORDS:
+                    stop_pos = start + tm.start()
+                    break
+            blocks.append(clean_text[start:stop_pos])
+    return blocks
 
 
-def _extract_keyword_block(clean_text: str, keyword: str) -> Optional[str]:
-    """Return text block immediately after standalone Eclipse keyword up to next keyword (>=2 chars) or EOF."""
-    blocks = _extract_all_keyword_blocks(clean_text, keyword)
+def _extract_keyword_block(clean_text: str, keyword: str, multi_record: bool = False) -> Optional[str]:
+    """Return first standalone Eclipse keyword block or None."""
+    blocks = _extract_all_keyword_blocks(clean_text, keyword, multi_record=multi_record)
     return blocks[0] if blocks else None
 
 
@@ -228,7 +259,7 @@ def _read_safe_deck_texts(master_data_path: Path) -> List[str]:
 
     def _visit(path: Path) -> None:
         resolved = path.resolve()
-        if resolved in visited:
+        if resolved in visited or len(visited) >= DeckParser.MAX_INCLUDE_FILES:
             return
         try:
             if not resolved.is_relative_to(master_dir):
@@ -243,11 +274,13 @@ def _read_safe_deck_texts(master_data_path: Path) -> List[str]:
         texts.append(clean)
 
         inc_matches = re.findall(
-            r"(?im)^\s*INCLUDE\s*(?:['\"]([^'\"]+)['\"]|([^\s/]+))\s*/?",
+            r"(?im)^\s*INCLUDE\b\s*(?:['\"]([^'\"]+)['\"]|([^\s]+))(?:\s*/|\s|$)",
             clean,
         )
         for q_inc, u_inc in inc_matches:
             inc_rel = (q_inc or u_inc).strip()
+            if not q_inc:
+                inc_rel = inc_rel.rstrip("/")
             if not inc_rel:
                 continue
             try:
@@ -265,44 +298,20 @@ def _read_safe_deck_texts(master_data_path: Path) -> List[str]:
 
 def _tokenize_eclipse_records(block: str) -> List[List[str]]:
     """Split an Eclipse keyword block into slash-delimited records of stripped tokens."""
-    records: List[List[str]] = []
-    cur: List[str] = []
-    for raw_tok in re.findall(r"'[^']*'|/|[^\s,/]+", block):
-        if raw_tok == "/":
-            if cur:
-                records.append(cur)
-                cur = []
-            else:
-                break
-        elif raw_tok.endswith("/") and len(raw_tok) > 1:
-            inner = raw_tok[:-1].strip()
-            if inner.startswith("'") and inner.endswith("'") and len(inner) >= 2:
-                inner = inner[1:-1].strip()
-            cur.append(inner)
-            records.append(cur)
-            cur = []
-        else:
-            tok = raw_tok
-            if tok.startswith("'") and tok.endswith("'") and len(tok) >= 2:
-                tok = tok[1:-1].strip()
-            cur.append(tok)
-    return records
+    return DeckParser._tokenize_eclipse_records(block, stop_keywords=DeckParser.BLOCK_STOP_KEYWORDS)
 
 
 def _parse_float_opt(tok: Optional[str]) -> Optional[float]:
     if tok is None:
         return None
-    try:
-        return float(tok)
-    except ValueError:
-        return None
+    return _parse_finite_float(tok)
 
 
 def parse_deck_simulation_params(master_data_path: Path) -> Dict:
     """
     Extract grid spacing (dx, dy, dz), fluid properties (oil_density, oil_viscosity,
     initial_pressure), and well schedule (WELSPECS/COMPDAT/WCONPROD/WCONINJE)
-    from an Eclipse .DATA deck cleanly expanding n* defaults.
+    from an Eclipse .DATA deck cleanly expanding n* defaults and converting FIELD/LAB to METRIC.
     """
     meta = DeckParser.parse_master_deck(master_data_path)
     dimens = meta["dimens"] or (15, 15, 6)
@@ -312,63 +321,86 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
     texts = _read_safe_deck_texts(master_data_path)
     combined = "\n".join(texts)
 
-    if re.search(r"(?im)^\s*METRIC\b", combined):
+    grid_hdr = re.search(r"(?im)^\s*GRID\b", combined)
+    runspec_text = combined[: grid_hdr.start()] if grid_hdr else combined
+
+    if re.search(r"(?im)^\s*METRIC\b", runspec_text):
         units = "METRIC"
-    elif re.search(r"(?im)^\s*LAB\b", combined):
+    elif re.search(r"(?im)^\s*LAB\b", runspec_text):
         units = "LAB"
-    elif re.search(r"(?im)^\s*FIELD\b", combined):
+    elif re.search(r"(?im)^\s*FIELD\b", runspec_text):
         units = "FIELD"
     else:
         units = "METRIC"
 
-    has_gas = bool(re.search(r"(?im)^\s*GAS\b", combined))
-    is_field = units == "FIELD"
-    len_to_m = 0.3048 if is_field else 1.0
-    press_to_bar = 0.06894757 if is_field else 1.0
-    dens_to_kgm3 = 16.018463 if is_field else 1.0
+    has_gas = bool(re.search(r"(?im)^\s*GAS\b", runspec_text))
+    if units == "FIELD":
+        len_to_m = 0.3048
+        press_to_bar = 0.06894757
+        dens_to_kgm3 = 16.018463
+    elif units == "LAB":
+        len_to_m = 0.01
+        press_to_bar = 1.01325
+        dens_to_kgm3 = 1000.0
+    else:
+        len_to_m = 1.0
+        press_to_bar = 1.0
+        dens_to_kgm3 = 1.0
 
     dx, dy, dz = 50.0, 50.0, 5.0
     found_axes = set()
     for axis_kws, target in ((("DX", "DXV"), "dx"), (("DY", "DYV"), "dy"), (("DZ", "DZV"), "dz")):
         for axis_kw in axis_kws:
-            blk = _extract_keyword_block(combined, axis_kw)
+            blk = _extract_keyword_block(combined, axis_kw, multi_record=False)
             if blk:
                 arr_str = blk.split("/")[0]
                 limit = max(nx, ny, nz) if axis_kw.endswith("V") else expected_cells
                 vals = [v * len_to_m for v in _expand_numeric_array(arr_str.split(), max_total=limit) if v > 0]
                 if vals:
-                    med = float(np.median(vals))
+                    mean_val = float(np.mean(vals))
                     if target == "dx":
-                        dx = med
+                        dx = mean_val
                     elif target == "dy":
-                        dy = med
+                        dy = mean_val
                     else:
-                        dz = med
+                        dz = mean_val
                     found_axes.add(target)
                     break
 
     if len(found_axes) < 3:
-        equals_axis_vals: Dict[str, List[float]] = {"DX": [], "DY": [], "DZ": []}
-        for eq_m in re.finditer(r"(?im)^\s*EQUALS\b[^\n]*\n", combined):
-            eq_tail = combined[eq_m.end() : eq_m.end() + 65536]
-            for rec in DeckParser._tokenize_eclipse_records(eq_tail, stop_keywords=DeckParser.BLOCK_STOP_KEYWORDS):
+        equals_axis_weighted: Dict[str, List[Tuple[float, int]]] = {"DX": [], "DY": [], "DZ": []}
+        for eq_m in re.finditer(r"(?im)^\s*EQUALS\s*\n", combined):
+            eq_recs, _ = DeckParser._scan_block_records_streaming(
+                combined, eq_m.end(), stop_keywords=DeckParser.BLOCK_STOP_KEYWORDS
+            )
+            for rec in eq_recs:
                 exp = _expand_record_tokens(rec, max_total=10)
                 if len(exp) >= 2 and exp[0]:
                     kw_u = exp[0].upper()
-                    if kw_u in equals_axis_vals:
+                    if kw_u in equals_axis_weighted:
                         v = _parse_float_opt(exp[1])
                         if v is not None and v > 0:
-                            equals_axis_vals[kw_u].append(v * len_to_m)
-        if "dx" not in found_axes and equals_axis_vals["DX"]:
-            dx = float(np.median(equals_axis_vals["DX"]))
-        if "dy" not in found_axes and equals_axis_vals["DY"]:
-            dy = float(np.median(equals_axis_vals["DY"]))
-        if "dz" not in found_axes and equals_axis_vals["DZ"]:
-            dz = float(np.median(equals_axis_vals["DZ"]))
+                            try:
+                                i1, i2, j1, j2, k1, k2, _ = DeckParser._parse_box_bounds(exp[2:8], (nx, ny, nz))
+                                w_cells = max(1, (i2 - i1 + 1) * (j2 - j1 + 1) * (k2 - k1 + 1))
+                            except ValueError:
+                                w_cells = 1
+                            equals_axis_weighted[kw_u].append((v * len_to_m, w_cells))
+        for target, eq_kw in (("dx", "DX"), ("dy", "DY"), ("dz", "DZ")):
+            pairs = equals_axis_weighted[eq_kw]
+            if target not in found_axes and pairs:
+                tot_w = sum(w for _, w in pairs)
+                w_mean = sum(val * w for val, w in pairs) / max(1, tot_w)
+                if target == "dx":
+                    dx = float(w_mean)
+                elif target == "dy":
+                    dy = float(w_mean)
+                else:
+                    dz = float(w_mean)
 
     oil_density = 820.0
     density_found = False
-    density_blk = _extract_keyword_block(combined, "DENSITY")
+    density_blk = _extract_keyword_block(combined, "DENSITY", multi_record=False)
     if density_blk:
         recs = _tokenize_eclipse_records(density_blk)
         if recs:
@@ -381,7 +413,7 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
                     density_found = True
 
     if not density_found:
-        gravity_blk = _extract_keyword_block(combined, "GRAVITY")
+        gravity_blk = _extract_keyword_block(combined, "GRAVITY", multi_record=False)
         if gravity_blk:
             recs = _tokenize_eclipse_records(gravity_blk)
             if recs:
@@ -393,7 +425,7 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
                         oil_density = float(rho)
 
     initial_pressure = 250.0
-    equil_blk = _extract_keyword_block(combined, "EQUIL")
+    equil_blk = _extract_keyword_block(combined, "EQUIL", multi_record=False)
     if equil_blk:
         recs = _tokenize_eclipse_records(equil_blk)
         if recs:
@@ -401,11 +433,11 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
             p0 = _parse_float_opt(exp[1]) if len(exp) >= 2 else None
             if p0 is not None:
                 p_bar = float(p0) * press_to_bar
-                if 10.0 <= p_bar <= 1000.0:
+                if 1.0 <= p_bar <= 1500.0:
                     initial_pressure = p_bar
 
     oil_viscosity = 2.0
-    pvto_blk = _extract_keyword_block(combined, "PVTO")
+    pvto_blk = _extract_keyword_block(combined, "PVTO", multi_record=True)
     if pvto_blk:
         recs = _tokenize_eclipse_records(pvto_blk)
         viscs: List[float] = []
@@ -418,7 +450,7 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
         if viscs:
             oil_viscosity = float(np.median(viscs))
     else:
-        pvdo_blk = _extract_keyword_block(combined, "PVDO")
+        pvdo_blk = _extract_keyword_block(combined, "PVDO", multi_record=True)
         if pvdo_blk:
             recs = _tokenize_eclipse_records(pvdo_blk)
             viscs = []
@@ -433,7 +465,7 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
     default_prod_bhp, default_inj_bhp = _default_well_bhps(initial_pressure)
 
     well_coords: Dict[str, Tuple[int, int]] = {}
-    for welspecs_blk in _extract_all_keyword_blocks(combined, "WELSPECS"):
+    for welspecs_blk in _extract_all_keyword_blocks(combined, "WELSPECS", multi_record=True):
         for rec in _tokenize_eclipse_records(welspecs_blk):
             exp = _expand_record_tokens(rec, max_total=16)
             if len(exp) >= 4 and exp[0]:
@@ -446,7 +478,7 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
                     well_coords[wname] = (wi, wj)
 
     well_comp: Dict[str, Tuple[int, int]] = {}
-    for compdat_blk in _extract_all_keyword_blocks(combined, "COMPDAT"):
+    for compdat_blk in _extract_all_keyword_blocks(combined, "COMPDAT", multi_record=True):
         for rec in _tokenize_eclipse_records(compdat_blk):
             exp = _expand_record_tokens(rec, max_total=16)
             if len(exp) >= 5 and exp[0]:
@@ -463,46 +495,58 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
                     else:
                         well_comp[wname] = (lo, hi)
 
-    inj_wells: Dict[str, float] = {}
-    for wconinje_blk in _extract_all_keyword_blocks(combined, "WCONINJE"):
+    inj_rules: List[Tuple[str, Optional[float]]] = []
+    for wconinje_blk in _extract_all_keyword_blocks(combined, "WCONINJE", multi_record=True):
         for rec in _tokenize_eclipse_records(wconinje_blk):
             exp = _expand_record_tokens(rec, max_total=16)
             if exp and exp[0]:
-                wname = exp[0].strip()
-                bhp = default_inj_bhp
+                pat = exp[0].strip()
+                explicit_bhp: Optional[float] = None
                 if len(exp) >= 7:
                     cand = _parse_float_opt(exp[6])
                     if cand is not None:
                         cand_bar = float(cand) * press_to_bar
                         if cand_bar > initial_pressure:
-                            bhp = cand_bar
-                inj_wells[wname] = bhp
+                            explicit_bhp = cand_bar
+                inj_rules.append((pat, explicit_bhp))
 
-    prod_wells: Dict[str, float] = {}
-    for kw in ("WCONPROD", "WCONHIST"):
-        for blk in _extract_all_keyword_blocks(combined, kw):
+    prod_rules: List[Tuple[str, Optional[float]]] = []
+    for kw in ("WCONHIST", "WCONPROD"):
+        for blk in _extract_all_keyword_blocks(combined, kw, multi_record=True):
             for rec in _tokenize_eclipse_records(blk):
                 exp = _expand_record_tokens(rec, max_total=16)
                 if exp and exp[0]:
-                    wname = exp[0].strip()
-                    bhp = default_prod_bhp
+                    pat = exp[0].strip()
+                    explicit_bhp = None
                     if kw == "WCONPROD" and len(exp) >= 9:
                         cand = _parse_float_opt(exp[8])
                         if cand is not None:
                             cand_bar = float(cand) * press_to_bar
-                            if 5.0 <= cand_bar < initial_pressure:
-                                bhp = cand_bar
-                    prod_wells[wname] = bhp
+                            if 1.0 <= cand_bar < initial_pressure:
+                                explicit_bhp = cand_bar
+                    prod_rules.append((pat, explicit_bhp))
+
+    def _match_rules(name: str, rules: List[Tuple[str, Optional[float]]]) -> Tuple[bool, Optional[float]]:
+        matched = False
+        best_bhp: Optional[float] = None
+        for pat, val in rules:
+            if pat == name or (("*" in pat or "?" in pat) and fnmatch.fnmatchcase(name, pat)):
+                matched = True
+                if val is not None:
+                    best_bhp = val
+        return matched, best_bhp
 
     wells: List[Dict] = []
     for wname, (wi, wj) in well_coords.items():
         k1, k2 = well_comp.get(wname, (0, max(0, nz - 1)))
-        if wname in inj_wells:
+        is_inj, inj_bhp = _match_rules(wname, inj_rules)
+        if is_inj:
             wtype = "INJ"
-            bhp = inj_wells[wname]
+            bhp = inj_bhp if inj_bhp is not None else default_inj_bhp
         else:
             wtype = "PROD"
-            bhp = prod_wells.get(wname, default_prod_bhp)
+            _, prod_bhp = _match_rules(wname, prod_rules)
+            bhp = prod_bhp if prod_bhp is not None else default_prod_bhp
         wells.append(
             {
                 "name": wname,
@@ -533,6 +577,13 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
     }
 
 
+def _wrap_tokens(tokens: List[str], per_line: int = 8) -> str:
+    lines: List[str] = []
+    for idx in range(0, len(tokens), per_line):
+        lines.append("  " + "  ".join(tokens[idx : idx + per_line]))
+    return "\n".join(lines)
+
+
 def write_cartesian_deck(
     model_dir: Path,
     model_name: str,
@@ -546,6 +597,9 @@ def write_cartesian_deck(
     wells: List[Dict],
     timesteps_days: Optional[List[float]] = None,
     top_depth: float = 2400.0,
+    dxv: Optional[List[float]] = None,
+    dyv: Optional[List[float]] = None,
+    dzv: Optional[List[float]] = None,
 ) -> Path:
     """
     Write a valid standalone 2-phase (OIL+WATER) Cartesian Eclipse .DATA deck and
@@ -564,10 +618,14 @@ def write_cartesian_deck(
         encoding="utf-8",
     )
 
-    # PVDO.INC (2-phase dead oil: strictly increasing P, decreasing Bo, non-decreasing mu)
-    p_low = max(10.0, round(initial_pressure * 0.4, 2))
-    p_mid = round(max(p_low + 15.0, float(initial_pressure)), 2)
-    p_high = round(p_mid + 120.0, 2)
+    # PVDO.INC (2-phase dead oil covering full operating pressure span without extrapolation)
+    prod_bhps = [float(w["bhp"]) for w in wells if w.get("type") != "INJ" and w.get("bhp") is not None]
+    inj_bhps = [float(w["bhp"]) for w in wells if w.get("type") == "INJ" and w.get("bhp") is not None]
+    p_low_cand = [initial_pressure * 0.4] + [b * 0.8 for b in prod_bhps]
+    p_low = max(1.0, round(min(p_low_cand), 2))
+    p_mid = round(max(p_low + 5.0, float(initial_pressure)), 2)
+    p_high_cand = [p_mid + 120.0] + [b + 50.0 for b in inj_bhps]
+    p_high = round(max(p_high_cand), 2)
     mu_mid = max(0.15, float(oil_viscosity))
     mu_low = round(max(0.10, mu_mid * 0.94), 4)
     mu_high = round(mu_mid * 1.08, 4)
@@ -615,9 +673,12 @@ def write_cartesian_deck(
         encoding="utf-8",
     )
 
-    # SUMMARY.INC
-    well_names_line = " ".join(f"'{w['name']}'" for w in wells) if wells else "/"
-    wbhp_block = f"WBHP\n  {well_names_line} /\n" if wells else ""
+    # SUMMARY.INC (wrapped cleanly under 80 columns for Eclipse compatibility)
+    if wells:
+        wbhp_tokens = [f"'{w['name']}'" for w in wells]
+        wbhp_block = "WBHP\n" + _wrap_tokens(wbhp_tokens, per_line=5) + " /\n"
+    else:
+        wbhp_block = ""
     (mod_dir / "SUMMARY.INC").write_text(
         f"FOPR\nFWPR\nFOPT\nFWPT\nFWCT\nFPR\n{wbhp_block}",
         encoding="utf-8",
@@ -678,14 +739,27 @@ def write_cartesian_deck(
         for t in timesteps_days:
             dts.append(f"{max(1.0, float(t) - prev):.1f}")
             prev = float(t)
-        tstep_str = " ".join(dts)
+        tstep_body = _wrap_tokens(dts, per_line=8) + " /"
     else:
-        tstep_str = "24*120.0"
-    sched_lines.extend(["TSTEP", f"  {tstep_str} /"])
+        tstep_body = "  24*120.0 /"
+    sched_lines.extend(["TSTEP", tstep_body])
     (mod_dir / "SCHEDULE.SCH").write_text("\n".join(sched_lines) + "\n", encoding="utf-8")
 
     # Master .DATA file
     layer_cells = nx * ny
+    if dxv is not None and len(dxv) == nx and len(set(round(float(v), 4) for v in dxv)) > 1:
+        dx_sec = "DXV\n" + _wrap_tokens([f"{float(v):.4f}" for v in dxv], per_line=10) + " /\n"
+    else:
+        dx_sec = f"DX\n  {total_cells}*{dx:.4f} /\n"
+    if dyv is not None and len(dyv) == ny and len(set(round(float(v), 4) for v in dyv)) > 1:
+        dy_sec = "DYV\n" + _wrap_tokens([f"{float(v):.4f}" for v in dyv], per_line=10) + " /\n"
+    else:
+        dy_sec = f"DY\n  {total_cells}*{dy:.4f} /\n"
+    if dzv is not None and len(dzv) == nz and len(set(round(float(v), 4) for v in dzv)) > 1:
+        dz_sec = "DZV\n" + _wrap_tokens([f"{float(v):.4f}" for v in dzv], per_line=10) + " /\n"
+    else:
+        dz_sec = f"DZ\n  {total_cells}*{dz:.4f} /\n"
+
     data_content = (
         "RUNSPEC\n\n"
         "TITLE\n"
@@ -702,12 +776,7 @@ def write_cartesian_deck(
         "START\n"
         "  1 'JAN' 2026 /\n\n"
         "GRID\n\n"
-        "DX\n"
-        f"  {total_cells}*{dx:.4f} /\n"
-        "DY\n"
-        f"  {total_cells}*{dy:.4f} /\n"
-        "DZ\n"
-        f"  {total_cells}*{dz:.4f} /\n"
+        f"{dx_sec}{dy_sec}{dz_sec}"
         "TOPS\n"
         f"  {layer_cells}*{top_depth:.2f} /\n\n"
         "INCLUDE\n"

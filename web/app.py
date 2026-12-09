@@ -4,12 +4,14 @@ Provides REST APIs for 3D/2D reservoir visualization, Cartesian builder & ZIP de
 batch ensemble generation, validation diagnostics, file inspection, and export (ZIP / .DATA / .INC).
 """
 
-from contextlib import asynccontextmanager
+from collections import OrderedDict
+from contextlib import asynccontextmanager, contextmanager
 import csv
 from datetime import datetime
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -87,6 +89,7 @@ MAX_MODELS_LIMIT = int(os.environ.get("MAX_MODELS", "50"))
 MAX_KEPT_ENSEMBLES = int(os.environ.get("MAX_KEPT_ENSEMBLES", "5"))
 MAX_KEPT_UPLOADS = 5
 GENERATE_COOLDOWN_SEC = float(os.environ.get("GENERATE_COOLDOWN_SEC", "3.0"))
+UPSCALE_COOLDOWN_SEC = float(os.environ.get("UPSCALE_COOLDOWN_SEC", "1.5"))
 
 generator_instance: Optional[SyntheticDataGenerator] = None
 try:
@@ -97,9 +100,23 @@ except Exception as exc:
 _generation_lock = threading.Lock()
 _fs_lock = threading.Lock()
 _baseline_flow_lock = threading.Lock()
+_upscale_semaphore = threading.BoundedSemaphore(1)
 _rate_limit_lock = threading.Lock()
-_rate_limit_last: Dict[str, float] = {}
+_rate_limit_last: "OrderedDict[str, float]" = OrderedDict()
 _baseline_flow_cache: Optional[Dict] = None
+
+
+@contextmanager
+def _upscale_slot():
+    if not _upscale_semaphore.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="Выполняется другой расчёт апскейлинга. Повторите запрос через пару секунд.",
+        )
+    try:
+        yield
+    finally:
+        _upscale_semaphore.release()
 
 
 def _validate_id(value: str, name: str = "id") -> str:
@@ -119,7 +136,10 @@ def _safe_path(base: Path, *parts: str, allow_base: bool = False) -> Path:
             clean = part.replace("\\", "/")
             if clean.startswith("/"):
                 raise HTTPException(status_code=400, detail="Invalid path")
-            target = target / clean
+            for seg in [s for s in clean.split("/") if s]:
+                target = target / seg
+                if target.is_symlink():
+                    raise HTTPException(status_code=400, detail="Symbolic links are not permitted")
         target_resolved = target.resolve()
     except HTTPException:
         raise
@@ -134,18 +154,17 @@ def _safe_path(base: Path, *parts: str, allow_base: bool = False) -> Path:
 
 
 def _check_rate_limit(bucket_key: str, cooldown_sec: float) -> None:
+    if cooldown_sec <= 0.0:
+        return
     now = time.monotonic()
     with _rate_limit_lock:
-        # Prune stale buckets so dict stays tiny
-        if len(_rate_limit_last) > 512:
-            cutoff = now - max(60.0, cooldown_sec * 10.0)
-            stale = [k for k, ts in _rate_limit_last.items() if ts < cutoff]
-            for k in stale:
-                _rate_limit_last.pop(k, None)
         last_ts = _rate_limit_last.get(bucket_key, 0.0)
         if (now - last_ts) < cooldown_sec:
             raise HTTPException(status_code=429, detail="Слишком частые запросы. Подождите несколько секунд.")
         _rate_limit_last[bucket_key] = now
+        _rate_limit_last.move_to_end(bucket_key)
+        while len(_rate_limit_last) > 512:
+            _rate_limit_last.popitem(last=False)
 
 
 def _load_manifest(ensemble_id: str) -> Tuple[Path, Dict]:
@@ -252,8 +271,8 @@ def _ensure_initial_ensemble() -> None:
             logger.warning("Failed seeding initial demo ensemble: %s", exc)
 
 
-def _cleanup_old_ensembles(max_keep: int = MAX_KEPT_ENSEMBLES) -> None:
-    """Keeps newest generated ensembles (never deleting ensemble_demo) and removes stale orphans."""
+def _cleanup_old_ensembles(max_keep: int = MAX_KEPT_ENSEMBLES, clean_staging_all: bool = False) -> None:
+    """Keeps newest generated ensembles (never deleting ensemble_demo) and removes stale orphans & staging dirs."""
     with _fs_lock:
         if not OUTPUT_DIR.is_dir():
             return
@@ -261,7 +280,13 @@ def _cleanup_old_ensembles(max_keep: int = MAX_KEPT_ENSEMBLES) -> None:
         finished = []
         for d in OUTPUT_DIR.iterdir():
             try:
-                if not d.is_dir() or not d.name.startswith("ensemble_") or d.name == "ensemble_demo":
+                if not d.is_dir():
+                    continue
+                if d.name.startswith("_stage_"):
+                    if clean_staging_all or (now - d.stat().st_mtime) > 600:
+                        shutil.rmtree(d, ignore_errors=True)
+                    continue
+                if not d.name.startswith("ensemble_") or d.name == "ensemble_demo":
                     continue
                 if (d / "manifest.json").is_file():
                     finished.append((d.stat().st_mtime, d))
@@ -300,6 +325,7 @@ def _cleanup_old_uploads(max_keep: int = MAX_KEPT_UPLOADS) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _cleanup_old_ensembles(clean_staging_all=True)
     _ensure_initial_ensemble()
     yield
 
@@ -415,7 +441,7 @@ class GenerateRequest(BaseModel):
 
 
 @app.get("/health")
-def health_check():
+async def health_check():
     """Health check endpoint; returns 503 if baseline model failed to initialize."""
     if generator_instance is None or generator_instance.base_model is None:
         raise HTTPException(status_code=503, detail="Service unavailable: baseline model not loaded")
@@ -537,6 +563,7 @@ def upload_base_model(request: Request, file: UploadFile = File(...)):
                     written = _copy_zip_entry_bounded(src, dst, remaining_bytes)
                 remaining_bytes -= written
                 extracted_files.append(dest)
+        raw_bytes = b""
 
         data_files = sorted(
             [p for p in extracted_files if p.suffix.lower() == ".data"],
@@ -569,11 +596,12 @@ def upload_base_model(request: Request, file: UploadFile = File(...)):
 
         try:
             loaded = DeckParser.load_reservoir_model(master_data)
+            props = list(loaded.get("properties", {}).keys())
+            del loaded
             sim_params = parse_deck_simulation_params(master_data)
         except Exception:
             raise HTTPException(status_code=422, detail="Не удалось разобрать массивы свойств или скважины модели Eclipse")
 
-        props = list(loaded.get("properties", {}).keys())
         if "PORO" not in props:
             raise HTTPException(status_code=422, detail="В модели отсутствует массив пористости PORO")
 
@@ -609,12 +637,19 @@ def upload_base_model(request: Request, file: UploadFile = File(...)):
             },
             "n_wells": len(sim_params["wells"]),
         }
-        (upload_dir / "upload_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        try:
+            meta_json = json.dumps(meta, indent=2, ensure_ascii=False, allow_nan=False)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Модель содержит некорректные числовые значения (NaN/Inf)")
+        (upload_dir / "upload_meta.json").write_text(meta_json, encoding="utf-8")
         _cleanup_old_uploads()
         return meta
     except HTTPException:
         shutil.rmtree(upload_dir, ignore_errors=True)
         raise
+    except OSError:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail="Некорректная структура или путь файла в архиве")
     except Exception as exc:
         logger.exception("Upload failed: %s", exc)
         shutil.rmtree(upload_dir, ignore_errors=True)
@@ -883,7 +918,7 @@ def get_ensemble_details(ensemble_id: str):
 
 @app.get("/api/model-slice")
 def get_synthetic_model_slice(ensemble_id: str, model_id: str, property_name: str = "PORO", layer_k: int = 1):
-    """Returns 2D slice for synthetic model layer K along with well markers."""
+    """Returns 2D slice (or X-Z vertical section when Ny==1 and Nz>1) along with well markers."""
     prop = property_name.upper()
     if prop not in ALLOWED_PROPERTIES:
         raise HTTPException(status_code=400, detail="Unsupported property name")
@@ -892,12 +927,18 @@ def get_synthetic_model_slice(ensemble_id: str, model_id: str, property_name: st
     arr_3d, (nx, ny, nz) = _load_model_property(ens_dir, model_id, manifest, prop)
 
     k_idx = int(np.clip(layer_k - 1, 0, nz - 1))
-    slice_2d = arr_3d[k_idx, :, :]
+    if ny == 1 and nz > 1:
+        plane = "xz"
+        slice_2d = arr_3d[:, 0, :]
+    else:
+        plane = "xy"
+        slice_2d = arr_3d[k_idx, :, :]
 
     return {
         "ensemble_id": ensemble_id,
         "model_id": model_id,
         "mode": manifest.get("mode", "deck"),
+        "plane": plane,
         "property": prop,
         "layer_k": k_idx + 1,
         "nz": nz,
@@ -1092,12 +1133,15 @@ def get_file_content(ensemble_id: str, model_id: str, rel_path: str):
     ens_dir = _safe_path(OUTPUT_DIR, ensemble_id)
     model_dir = _safe_path(ens_dir, model_id)
     target_file = _safe_path(model_dir, rel_path)
+    if target_file.suffix.lower() not in ALLOWED_TEXT_EXTS:
+        raise HTTPException(status_code=403, detail="File type not permitted for preview")
     if not target_file.is_file():
-        target_file = _safe_path(ens_dir, rel_path)
+        if rel_path in {"summary_production_curves.csv", "manifest.json"}:
+            target_file = _safe_path(ens_dir, rel_path)
         if not target_file.is_file():
             raise HTTPException(status_code=404, detail="File not found")
 
-    if target_file.is_symlink() or target_file.suffix.lower() not in ALLOWED_TEXT_EXTS:
+    if target_file.is_symlink():
         raise HTTPException(status_code=403, detail="File type not permitted for preview")
     if target_file.stat().st_size > MAX_PREVIEW_BYTES:
         raise HTTPException(status_code=413, detail="File too large for inline preview")
@@ -1120,8 +1164,11 @@ def get_file_content(ensemble_id: str, model_id: str, rel_path: str):
 
 
 @app.get("/api/export-zip")
-def export_ensemble_zip(ensemble_id: str, model_id: Optional[str] = None):
+def export_ensemble_zip(request: Request, ensemble_id: str, model_id: Optional[str] = None):
     """Streams a ZIP archive of a single model or the entire ensemble (bounded memory spool)."""
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(f"export:{client_ip}", cooldown_sec=UPSCALE_COOLDOWN_SEC)
+
     _validate_id(ensemble_id, "ensemble_id")
     ens_dir = _safe_path(OUTPUT_DIR, ensemble_id)
     if model_id:
@@ -1136,14 +1183,17 @@ def export_ensemble_zip(ensemble_id: str, model_id: Optional[str] = None):
         raise HTTPException(status_code=404, detail="Target model or ensemble directory not found")
 
     spool = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
-    allowed_zip_exts = ALLOWED_TEXT_EXTS | {".npz"}
-    with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(target_path.rglob("*")):
-            if f.is_file() and not f.is_symlink() and f.suffix.lower() in allowed_zip_exts:
-                rel_in_zip = f.relative_to(target_path)
-                z.write(f, arcname=rel_in_zip.as_posix())
-
-    spool.seek(0)
+    try:
+        allowed_zip_exts = ALLOWED_TEXT_EXTS | {".npz"}
+        with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED) as z:
+            for f in sorted(target_path.rglob("*")):
+                if f.is_file() and not f.is_symlink() and f.suffix.lower() in allowed_zip_exts:
+                    rel_in_zip = f.relative_to(target_path)
+                    z.write(f, arcname=rel_in_zip.as_posix())
+        spool.seek(0)
+    except Exception:
+        spool.close()
+        raise
 
     def _stream_and_close():
         try:
@@ -1168,7 +1218,8 @@ def download_single_file(ensemble_id: str, model_id: str, rel_path: str):
     model_dir = _safe_path(ens_dir, model_id)
     target_file = _safe_path(model_dir, rel_path)
     if not target_file.is_file():
-        target_file = _safe_path(ens_dir, rel_path)
+        if rel_path in {"summary_production_curves.csv", "manifest.json"}:
+            target_file = _safe_path(ens_dir, rel_path)
         if not target_file.is_file():
             raise HTTPException(status_code=404, detail="File not found")
 
@@ -1230,216 +1281,312 @@ def _resolve_model_timesteps(ens_dir: Path, model_id: str) -> List[float]:
     return [float(30 * m) for m in range(1, 25)]
 
 
+def _load_cached_model_flow(ens_dir: Path, model_id: str) -> Optional[Dict]:
+    csv_file = ens_dir / "summary_production_curves.csv"
+    if not csv_file.is_file():
+        return None
+    rows: List[Tuple[float, float, float]] = []
+    try:
+        with csv_file.open("r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                if row.get("model_id") == model_id:
+                    rows.append((float(row["time_days"]), float(row["fopr"]), float(row["fwct"])))
+    except (OSError, ValueError, KeyError):
+        return None
+    if not rows:
+        return None
+    rows.sort(key=lambda r: r[0])
+    return {
+        "time_days": [r[0] for r in rows],
+        "FOPR": [r[1] for r in rows],
+        "FWCT": [r[2] for r in rows],
+    }
+
+
 @app.post("/api/upscale-upload")
 def upscale_uploaded_model(req: UpscaleUploadRequest, request: Request):
     """Upscale a large uploaded Eclipse deck down to <= MAX_WEB_CELLS and save as ready upload."""
     client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(f"upscale_up:{client_ip}", cooldown_sec=1.0)
+    _check_rate_limit(f"upscale_up:{client_ip}", cooldown_sec=UPSCALE_COOLDOWN_SEC)
 
     _validate_id(req.upload_id, "upload_id")
     staging_dir = OUTPUT_DIR / f"_stage_up_{uuid.uuid4().hex[:8]}"
-    try:
-        staged_master, orig_filename = _stage_uploaded_deck(req.upload_id, staging_dir)
-        loaded = DeckParser.load_reservoir_model(staged_master)
-        sim_params = parse_deck_simulation_params(staged_master)
-        raw_props = loaded.get("properties", {})
-        if "PORO" not in raw_props:
-            raise HTTPException(status_code=422, detail="В модели отсутствует массив PORO")
+    new_up_dir: Optional[Path] = None
 
-        poro = raw_props["PORO"]
-        permx = raw_props.get("PERMX")
-        if permx is None:
-            permx = np.maximum(1.0, 10.0 ** (6.0 * poro + 0.8))
-        full_props: Dict[str, np.ndarray] = {
-            "PORO": poro,
-            "PERMX": permx,
-            "PERMY": raw_props.get("PERMY", permx * 0.85),
-            "PERMZ": raw_props.get("PERMZ", permx * 0.20),
-            "NTG": raw_props.get("NTG", np.full_like(poro, 0.85)),
-        }
+    with _upscale_slot():
+        try:
+            staged_master, orig_filename = _stage_uploaded_deck(
+                req.upload_id, staging_dir, allow_requires_upscaling=True
+            )
+            meta_pre = DeckParser.parse_master_deck(staged_master)
+            pre_dim = meta_pre.get("dimens")
+            if not pre_dim or len(pre_dim) != 3 or min(pre_dim) <= 0:
+                raise HTTPException(status_code=422, detail="В файле .DATA не найдена корректная секция DIMENS")
+            pnx, pny, pnz = int(pre_dim[0]), int(pre_dim[1]), int(pre_dim[2])
+            if pnx * pny * pnz > MAX_UPSCALE_UPLOAD_CELLS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Размер сетки превышает лимит {MAX_UPSCALE_UPLOAD_CELLS:,} ячеек",
+                )
 
-        nx, ny, nz = loaded["dimens"]
-        cell_sizes = (float(sim_params["dx"]), float(sim_params["dy"]), float(sim_params["dz"]))
-        up_res = ReservoirUpscaler.upscale_properties(
-            full_props,
-            factors=(req.fx, req.fy, req.fz),
-            method=req.method,
-            cell_size_m=cell_sizes,
-        )
-        cnx, cny, cnz = up_res["coarse_dimens"]
-        if cnx * cny * cnz > MAX_WEB_CELLS:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"После укрупнения {req.fx}×{req.fy}×{req.fz} сетка "
-                    f"{cnx}×{cny}×{cnz} ({cnx * cny * cnz} ячеек) всё ещё превышает лимит {MAX_WEB_CELLS}."
-                ),
+            # Pre-check coarse ceiling BEFORE allocating or running any solves
+            pred_cnx = math.ceil(pnx / min(req.fx, pnx))
+            pred_cny = math.ceil(pny / min(req.fy, pny))
+            pred_cnz = math.ceil(pnz / min(req.fz, pnz))
+            if pred_cnx * pred_cny * pred_cnz > MAX_WEB_CELLS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"После укрупнения {req.fx}×{req.fy}×{req.fz} сетка "
+                        f"{pred_cnx}×{pred_cny}×{pred_cnz} ({pred_cnx * pred_cny * pred_cnz:,} ячеек) "
+                        f"всё ещё превышает лимит {MAX_WEB_CELLS:,}. Увеличьте коэффициенты укрупнения."
+                    ),
+                )
+
+            loaded = DeckParser.load_reservoir_model(staged_master)
+            sim_params = parse_deck_simulation_params(staged_master)
+            raw_props = loaded.get("properties", {})
+            if "PORO" not in raw_props:
+                raise HTTPException(status_code=422, detail="В модели отсутствует массив PORO")
+
+            poro = raw_props["PORO"]
+            permx = raw_props.get("PERMX")
+            if permx is None:
+                permx = np.maximum(1.0, 10.0 ** (6.0 * poro + 0.8))
+            full_props: Dict[str, np.ndarray] = {
+                "PORO": poro,
+                "PERMX": permx,
+                "PERMY": raw_props.get("PERMY", permx * 0.85),
+                "PERMZ": raw_props.get("PERMZ", permx * 0.20),
+                "NTG": raw_props.get("NTG", np.full_like(poro, 0.85)),
+            }
+
+            nx, ny, nz = loaded["dimens"]
+            del loaded
+            cell_sizes = (float(sim_params["dx"]), float(sim_params["dy"]), float(sim_params["dz"]))
+            up_res = ReservoirUpscaler.upscale_properties(
+                full_props,
+                factors=(req.fx, req.fy, req.fz),
+                method=req.method,
+                cell_size_m=cell_sizes,
+            )
+            cnx, cny, cnz = up_res["coarse_dimens"]
+            coarse_wells = ReservoirUpscaler.remap_wells(sim_params["wells"], (nx, ny, nz), up_res["partitions"])
+            dx_c, dy_c, dz_c = up_res["cell_size_m_coarse"]
+
+            new_upload_id = f"up_upscaled_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+            UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            new_up_dir = _safe_path(UPLOADS_DIR, new_upload_id)
+            inc_dir = new_up_dir / "LIBRARY_OF_MODULS"
+            inc_dir.mkdir(parents=True, exist_ok=True)
+
+            model_stem = "UPSCALED_BASE"
+            for kw, arr in up_res["properties"].items():
+                DeckParser.write_property_inc(inc_dir / f"{model_stem}_{kw}.inc", kw, arr)
+
+            new_master = write_cartesian_deck(
+                model_dir=new_up_dir,
+                model_name=model_stem,
+                dimens=(cnx, cny, cnz),
+                dx=dx_c,
+                dy=dy_c,
+                dz=dz_c,
+                oil_density=float(sim_params["oil_density"]),
+                oil_viscosity=float(sim_params["oil_viscosity"]),
+                initial_pressure=float(sim_params["initial_pressure"]),
+                wells=coarse_wells,
+                dxv=up_res.get("dxv_coarse"),
+                dyv=up_res.get("dyv_coarse"),
+                dzv=up_res.get("dzv_coarse"),
             )
 
-        coarse_wells = ReservoirUpscaler.remap_wells(sim_params["wells"], (nx, ny, nz), up_res["partitions"])
-        dx_c, dy_c, dz_c = up_res["cell_size_m_coarse"]
-
-        new_upload_id = f"up_upscaled_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        new_up_dir = _safe_path(UPLOADS_DIR, new_upload_id)
-        inc_dir = new_up_dir / "LIBRARY_OF_MODULS"
-        inc_dir.mkdir(parents=True, exist_ok=True)
-
-        model_stem = "UPSCALED_BASE"
-        for kw, arr in up_res["properties"].items():
-            DeckParser.write_property_inc(inc_dir / f"{model_stem}_{kw}.inc", kw, arr)
-
-        new_master = write_cartesian_deck(
-            model_dir=new_up_dir,
-            model_name=model_stem,
-            dimens=(cnx, cny, cnz),
-            dx=dx_c,
-            dy=dy_c,
-            dz=dz_c,
-            oil_density=float(sim_params["oil_density"]),
-            oil_viscosity=float(sim_params["oil_viscosity"]),
-            initial_pressure=float(sim_params["initial_pressure"]),
-            wells=coarse_wells,
-        )
-
-        meta = {
-            "upload_id": new_upload_id,
-            "filename": f"{Path(orig_filename).stem}_upscaled_{cnx}x{cny}x{cnz}.zip",
-            "master_rel_path": new_master.name,
-            "dimens": [cnx, cny, cnz],
-            "requires_upscaling": False,
-            "suggested_factors": [1, 1, 1],
-            "suggested_dimens": [cnx, cny, cnz],
-            "upscaled_from": {
-                "upload_id": req.upload_id,
-                "fine_dimens": [nx, ny, nz],
-                "factors": [req.fx, req.fy, req.fz],
-                "method": req.method,
-                "metrics": up_res["metrics"],
-            },
-            "units": "METRIC",
-            "has_gas": bool(sim_params.get("has_gas", False)),
-            "properties": list(up_res["properties"].keys()),
-            "cell_size_m": {"dx": dx_c, "dy": dy_c, "dz": dz_c},
-            "fluid": {
-                "oil_density": sim_params["oil_density"],
-                "oil_viscosity": sim_params["oil_viscosity"],
-                "initial_pressure": sim_params["initial_pressure"],
-            },
-            "n_wells": len(coarse_wells),
-        }
-        (new_up_dir / "upload_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-        _cleanup_old_uploads()
-        return meta
-    finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+            base_stem = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(orig_filename).stem)[:45]
+            meta = {
+                "upload_id": new_upload_id,
+                "filename": f"{base_stem}_up_{cnx}x{cny}x{cnz}.zip"[:80],
+                "master_rel_path": new_master.name,
+                "dimens": [cnx, cny, cnz],
+                "requires_upscaling": False,
+                "suggested_factors": [1, 1, 1],
+                "suggested_dimens": [cnx, cny, cnz],
+                "upscaled_from": {
+                    "upload_id": req.upload_id,
+                    "fine_dimens": [nx, ny, nz],
+                    "factors": [req.fx, req.fy, req.fz],
+                    "method": req.method,
+                    "metrics": up_res["metrics"],
+                },
+                "units": "METRIC",
+                "has_gas": False,
+                "properties": list(up_res["properties"].keys()),
+                "cell_size_m": {"dx": dx_c, "dy": dy_c, "dz": dz_c},
+                "fluid": {
+                    "oil_density": sim_params["oil_density"],
+                    "oil_viscosity": sim_params["oil_viscosity"],
+                    "initial_pressure": sim_params["initial_pressure"],
+                },
+                "n_wells": len(coarse_wells),
+            }
+            meta_json = json.dumps(meta, indent=2, ensure_ascii=False, allow_nan=False)
+            (new_up_dir / "upload_meta.json").write_text(meta_json, encoding="utf-8")
+            _cleanup_old_uploads()
+            return meta
+        except HTTPException:
+            if new_up_dir is not None:
+                shutil.rmtree(new_up_dir, ignore_errors=True)
+            raise
+        except ValueError as exc:
+            if new_up_dir is not None:
+                shutil.rmtree(new_up_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            if new_up_dir is not None:
+                shutil.rmtree(new_up_dir, ignore_errors=True)
+            logger.exception("Upload upscaling failed: %s", exc)
+            raise HTTPException(status_code=500, detail="Ошибка при апскейлинге загруженной модели")
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 @app.post("/api/upscale-model")
-def upscale_existing_model(req: UpscaleModelRequest):
+def upscale_existing_model(req: UpscaleModelRequest, request: Request):
     """Compute fine vs upscaled slices, QA metrics, and IMPES flow comparison for a generated model."""
-    ens_dir, manifest = _load_manifest(req.ensemble_id)
-    props, (nx, ny, nz) = _load_full_model_props(ens_dir, req.model_id, manifest)
-    cs = manifest.get("cell_size_m") or {}
-    dx = float(cs.get("dx", 50.0))
-    dy = float(cs.get("dy", 50.0))
-    dz = float(cs.get("dz", 5.0))
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(f"upscale_model:{client_ip}", cooldown_sec=UPSCALE_COOLDOWN_SEC)
 
-    up_res = ReservoirUpscaler.upscale_properties(
-        props,
-        factors=(req.fx, req.fy, req.fz),
-        method=req.method,
-        cell_size_m=(dx, dy, dz),
-    )
-    cnx, cny, cnz = up_res["coarse_dimens"]
-    dx_c, dy_c, dz_c = up_res["cell_size_m_coarse"]
+    if req.fx == 1 and req.fy == 1 and req.fz == 1:
+        raise HTTPException(status_code=400, detail="Выберите коэффициент укрупнения > 1 хотя бы по одной оси.")
 
-    z_parts = up_res["partitions"][0]
-    k_map = [0] * nz
-    for kc, (z0, z1) in enumerate(z_parts):
-        for idx in range(z0, z1):
-            k_map[idx] = kc
+    with _upscale_slot():
+        try:
+            ens_dir, manifest = _load_manifest(req.ensemble_id)
+            props, (nx, ny, nz) = _load_full_model_props(ens_dir, req.model_id, manifest)
+            cs = manifest.get("cell_size_m") or {}
+            dx = float(cs.get("dx", 50.0))
+            dy = float(cs.get("dy", 50.0))
+            dz = float(cs.get("dz", 5.0))
 
-    k_fine = int(np.clip(req.layer_k - 1, 0, nz - 1))
-    k_coarse = int(np.clip(k_map[k_fine], 0, cnz - 1))
-    fine_slice = props[req.property_name][k_fine, :, :]
-    coarse_slice = up_res["properties"][req.property_name][k_coarse, :, :]
+            up_res = ReservoirUpscaler.upscale_properties(
+                props,
+                factors=(req.fx, req.fy, req.fz),
+                method=req.method,
+                cell_size_m=(dx, dy, dz),
+            )
+            cnx, cny, cnz = up_res["coarse_dimens"]
+            dx_c, dy_c, dz_c = up_res["cell_size_m_coarse"]
 
-    flow_comparison = None
-    if req.compare_flow:
-        fluid = manifest.get("fluid") or {}
-        p_init = float(fluid.get("initial_pressure", 250.0))
-        mu_o = float(fluid.get("oil_viscosity", 2.0))
-        raw_wells = manifest.get("wells")
-        if not raw_wells:
-            from engine.deck_builder import generate_well_pattern
-            raw_wells = generate_well_pattern(nx, ny, nz, "five_spot", p_init)
-        coarse_wells = ReservoirUpscaler.remap_wells(raw_wells, (nx, ny, nz), up_res["partitions"])
-        t_steps = _resolve_model_timesteps(ens_dir, req.model_id)
+            z_parts = up_res["partitions"][0]
+            k_map = [0] * nz
+            for kc, (z0, z1) in enumerate(z_parts):
+                for idx in range(z0, z1):
+                    k_map[idx] = kc
 
-        fine_sim = ReservoirProxySimulator(
-            dimens=(nx, ny, nz), dx=dx, dy=dy, dz=dz, initial_pressure=p_init, oil_viscosity=mu_o
-        )
-        coarse_sim = ReservoirProxySimulator(
-            dimens=(cnx, cny, cnz), dx=dx_c, dy=dy_c, dz=dz_c, initial_pressure=p_init, oil_viscosity=mu_o
-        )
-        fine_flow = fine_sim.simulate(
-            props["PORO"], props["PERMX"], props["PERMY"], props["PERMZ"],
-            timesteps_days=t_steps, wells=raw_wells,
-        )
-        coarse_flow = coarse_sim.simulate(
-            up_res["properties"]["PORO"],
-            up_res["properties"]["PERMX"],
-            up_res["properties"]["PERMY"],
-            up_res["properties"]["PERMZ"],
-            timesteps_days=t_steps,
-            wells=coarse_wells,
-        )
-        f_fopr = np.asarray(fine_flow["field"]["FOPR"], dtype=np.float64)
-        c_fopr = np.asarray(coarse_flow["field"]["FOPR"], dtype=np.float64)
-        f_fwct = np.asarray(fine_flow["field"]["FWCT"], dtype=np.float64)
-        c_fwct = np.asarray(coarse_flow["field"]["FWCT"], dtype=np.float64)
+            k_fine = int(np.clip(req.layer_k - 1, 0, nz - 1))
+            k_coarse = int(np.clip(k_map[k_fine], 0, cnz - 1))
+            if ny == 1 and nz > 1:
+                plane = "xz"
+                fine_slice = props[req.property_name][:, 0, :]
+                coarse_slice = up_res["properties"][req.property_name][:, 0, :]
+            else:
+                plane = "xy"
+                fine_slice = props[req.property_name][k_fine, :, :]
+                coarse_slice = up_res["properties"][req.property_name][k_coarse, :, :]
 
-        valid_mask = np.abs(f_fopr) > 1e-6
-        if np.any(valid_mask):
-            fopr_mape = float(np.mean(np.abs(c_fopr[valid_mask] - f_fopr[valid_mask]) / np.abs(f_fopr[valid_mask])) * 100.0)
-        else:
-            fopr_mape = 0.0
-        fwct_mae = float(np.mean(np.abs(c_fwct - f_fwct)))
-        if not np.isfinite(fopr_mape):
-            fopr_mape = 0.0
-        if not np.isfinite(fwct_mae):
-            fwct_mae = 0.0
+            flow_comparison = None
+            if req.compare_flow:
+                fluid = manifest.get("fluid") or {}
+                p_init = float(fluid.get("initial_pressure", 250.0))
+                mu_o = float(fluid.get("oil_viscosity", 2.0))
+                raw_wells = manifest.get("wells")
+                if not raw_wells:
+                    from engine.deck_builder import generate_well_pattern
+                    raw_wells = generate_well_pattern(nx, ny, nz, "five_spot", p_init)
+                coarse_wells = ReservoirUpscaler.remap_wells(raw_wells, (nx, ny, nz), up_res["partitions"])
+                t_steps = _resolve_model_timesteps(ens_dir, req.model_id)
 
-        flow_comparison = {
-            "time_days": fine_flow["time_days"],
-            "fine": {"FOPR": fine_flow["field"]["FOPR"], "FWCT": fine_flow["field"]["FWCT"]},
-            "coarse": {"FOPR": coarse_flow["field"]["FOPR"], "FWCT": coarse_flow["field"]["FWCT"]},
-            "fopr_mape_pct": round(fopr_mape, 2),
-            "fwct_mae_pct": round(fwct_mae, 2),
-        }
+                cached_fine = _load_cached_model_flow(ens_dir, req.model_id)
+                if cached_fine is not None and len(cached_fine["time_days"]) == len(t_steps):
+                    fine_field = cached_fine
+                    time_days = cached_fine["time_days"]
+                else:
+                    fine_sim = ReservoirProxySimulator(
+                        dimens=(nx, ny, nz), dx=dx, dy=dy, dz=dz, initial_pressure=p_init, oil_viscosity=mu_o
+                    )
+                    fine_sim_res = fine_sim.simulate(
+                        props["PORO"], props["PERMX"], props["PERMY"], props["PERMZ"],
+                        timesteps_days=t_steps, wells=raw_wells,
+                    )
+                    fine_field = fine_sim_res["field"]
+                    time_days = fine_sim_res["time_days"]
 
-    return {
-        "ensemble_id": req.ensemble_id,
-        "model_id": req.model_id,
-        "method": req.method,
-        "method_label": UPSCALE_METHODS[req.method],
-        "property_name": req.property_name,
-        "fine_dimens": [nx, ny, nz],
-        "coarse_dimens": [cnx, cny, cnz],
-        "fine_cell_m": [round(dx, 3), round(dy, 3), round(dz, 3)],
-        "coarse_cell_m": list(up_res["cell_size_m_coarse"]),
-        "layer_k_fine": k_fine + 1,
-        "layer_k_coarse": k_coarse + 1,
-        "metrics": up_res["metrics"],
-        "fine_slice": np.round(fine_slice, 4).tolist(),
-        "coarse_slice": np.round(coarse_slice, 4).tolist(),
-        "flow_comparison": flow_comparison,
-    }
+                coarse_sim = ReservoirProxySimulator(
+                    dimens=(cnx, cny, cnz), dx=dx_c, dy=dy_c, dz=dz_c, initial_pressure=p_init, oil_viscosity=mu_o
+                )
+                coarse_flow = coarse_sim.simulate(
+                    up_res["properties"]["PORO"],
+                    up_res["properties"]["PERMX"],
+                    up_res["properties"]["PERMY"],
+                    up_res["properties"]["PERMZ"],
+                    timesteps_days=time_days,
+                    wells=coarse_wells,
+                )
+                f_fopr = np.asarray(fine_field["FOPR"], dtype=np.float64)
+                c_fopr = np.asarray(coarse_flow["field"]["FOPR"], dtype=np.float64)
+                f_fwct = np.asarray(fine_field["FWCT"], dtype=np.float64)
+                c_fwct = np.asarray(coarse_flow["field"]["FWCT"], dtype=np.float64)
+
+                valid_mask = np.abs(f_fopr) > 1e-6
+                if np.any(valid_mask):
+                    fopr_mape = float(
+                        np.mean(np.abs(c_fopr[valid_mask] - f_fopr[valid_mask]) / np.abs(f_fopr[valid_mask])) * 100.0
+                    )
+                else:
+                    fopr_mape = 0.0
+                # FWCT is in [0, 1] fraction; express MAE in percentage points matching the 0..100% chart
+                fwct_mae = float(np.mean(np.abs(c_fwct - f_fwct))) * 100.0
+                if not np.isfinite(fopr_mape):
+                    fopr_mape = 0.0
+                if not np.isfinite(fwct_mae):
+                    fwct_mae = 0.0
+
+                flow_comparison = {
+                    "time_days": time_days,
+                    "fine": {"FOPR": fine_field["FOPR"], "FWCT": fine_field["FWCT"]},
+                    "coarse": {"FOPR": coarse_flow["field"]["FOPR"], "FWCT": coarse_flow["field"]["FWCT"]},
+                    "fopr_mape_pct": round(fopr_mape, 2),
+                    "fwct_mae_pct": round(fwct_mae, 2),
+                }
+
+            return {
+                "ensemble_id": req.ensemble_id,
+                "model_id": req.model_id,
+                "method": req.method,
+                "method_label": UPSCALE_METHODS[req.method],
+                "property_name": req.property_name,
+                "plane": plane,
+                "fine_dimens": [nx, ny, nz],
+                "coarse_dimens": [cnx, cny, cnz],
+                "fine_cell_m": [round(dx, 3), round(dy, 3), round(dz, 3)],
+                "coarse_cell_m": list(up_res["cell_size_m_coarse"]),
+                "layer_k_fine": k_fine + 1,
+                "layer_k_coarse": k_coarse + 1,
+                "metrics": up_res["metrics"],
+                "fine_slice": np.round(fine_slice, 4).tolist(),
+                "coarse_slice": np.round(coarse_slice, 4).tolist(),
+                "flow_comparison": flow_comparison,
+            }
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            logger.exception("Model upscaling failed: %s", exc)
+            raise HTTPException(status_code=500, detail="Ошибка при выполнении апскейлинга модели")
 
 
 @app.get("/api/export-upscaled-zip")
 def export_upscaled_zip(
+    request: Request,
     ensemble_id: str,
     model_id: str,
     fx: int = 2,
@@ -1448,88 +1595,112 @@ def export_upscaled_zip(
     method: str = "cardwell_parsons",
 ):
     """Exports an upscaled standalone Cartesian Eclipse deck (.DATA + .INC) as a ZIP archive."""
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(f"upscale_zip:{client_ip}", cooldown_sec=UPSCALE_COOLDOWN_SEC)
+
     if not (1 <= fx <= 8 and 1 <= fy <= 8 and 1 <= fz <= 8):
         raise HTTPException(status_code=400, detail="Коэффициенты укрупнения должны быть в диапазоне 1..8")
+    if fx == 1 and fy == 1 and fz == 1:
+        raise HTTPException(status_code=400, detail="Выберите коэффициент укрупнения > 1 хотя бы по одной оси.")
     if method not in UPSCALE_METHODS:
         raise HTTPException(status_code=400, detail="Неизвестный метод апскейлинга")
 
-    ens_dir, manifest = _load_manifest(ensemble_id)
-    props, (nx, ny, nz) = _load_full_model_props(ens_dir, model_id, manifest)
-    cs = manifest.get("cell_size_m") or {}
-    dx = float(cs.get("dx", 50.0))
-    dy = float(cs.get("dy", 50.0))
-    dz = float(cs.get("dz", 5.0))
-
-    up_res = ReservoirUpscaler.upscale_properties(
-        props,
-        factors=(fx, fy, fz),
-        method=method,
-        cell_size_m=(dx, dy, dz),
-    )
-    cnx, cny, cnz = up_res["coarse_dimens"]
-    dx_c, dy_c, dz_c = up_res["cell_size_m_coarse"]
-
-    fluid = manifest.get("fluid") or {}
-    p_init = float(fluid.get("initial_pressure", 250.0))
-    mu_o = float(fluid.get("oil_viscosity", 2.0))
-    rho_o = float(fluid.get("oil_density", 840.0))
-    raw_wells = manifest.get("wells")
-    if not raw_wells:
-        from engine.deck_builder import generate_well_pattern
-        raw_wells = generate_well_pattern(nx, ny, nz, "five_spot", p_init)
-    coarse_wells = ReservoirUpscaler.remap_wells(raw_wells, (nx, ny, nz), up_res["partitions"])
-    t_steps = _resolve_model_timesteps(ens_dir, model_id)
-
-    deck_stem = f"{re.sub(r'[^A-Za-z0-9_-]', '_', model_id)}_UPSCALED"
-    archive_name = f"{re.sub(r'[^A-Za-z0-9_.-]', '_', ensemble_id)}_{re.sub(r'[^A-Za-z0-9_.-]', '_', model_id)}_upscaled_{fx}x{fy}x{fz}.zip"
-
-    spool = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        out_path = Path(tmp_dir)
-        inc_dir = out_path / "LIBRARY_OF_MODULS"
-        inc_dir.mkdir(parents=True, exist_ok=True)
-        for kw, arr in up_res["properties"].items():
-            DeckParser.write_property_inc(inc_dir / f"{deck_stem}_{kw}.inc", kw, arr)
-        write_cartesian_deck(
-            model_dir=out_path,
-            model_name=deck_stem,
-            dimens=(cnx, cny, cnz),
-            dx=dx_c,
-            dy=dy_c,
-            dz=dz_c,
-            oil_density=rho_o,
-            oil_viscosity=mu_o,
-            initial_pressure=p_init,
-            wells=coarse_wells,
-            timesteps_days=t_steps,
-        )
-        with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED) as zf:
-            for f in sorted(out_path.rglob("*")):
-                if f.is_file() and f.suffix.lower() in ALLOWED_TEXT_EXTS:
-                    zf.write(f, arcname=f.relative_to(out_path).as_posix())
-
-    spool.seek(0)
-
-    def _stream_and_close():
+    with _upscale_slot():
         try:
-            while chunk := spool.read(65536):
-                yield chunk
-        finally:
-            spool.close()
+            ens_dir, manifest = _load_manifest(ensemble_id)
+            props, (nx, ny, nz) = _load_full_model_props(ens_dir, model_id, manifest)
+            cs = manifest.get("cell_size_m") or {}
+            dx = float(cs.get("dx", 50.0))
+            dy = float(cs.get("dy", 50.0))
+            dz = float(cs.get("dz", 5.0))
 
-    return StreamingResponse(
-        _stream_and_close(),
-        media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{archive_name}"'},
-    )
+            up_res = ReservoirUpscaler.upscale_properties(
+                props,
+                factors=(fx, fy, fz),
+                method=method,
+                cell_size_m=(dx, dy, dz),
+            )
+            cnx, cny, cnz = up_res["coarse_dimens"]
+            dx_c, dy_c, dz_c = up_res["cell_size_m_coarse"]
+
+            fluid = manifest.get("fluid") or {}
+            p_init = float(fluid.get("initial_pressure", 250.0))
+            mu_o = float(fluid.get("oil_viscosity", 2.0))
+            rho_o = float(fluid.get("oil_density", 840.0))
+            raw_wells = manifest.get("wells")
+            if not raw_wells:
+                from engine.deck_builder import generate_well_pattern
+                raw_wells = generate_well_pattern(nx, ny, nz, "five_spot", p_init)
+            coarse_wells = ReservoirUpscaler.remap_wells(raw_wells, (nx, ny, nz), up_res["partitions"])
+            t_steps = _resolve_model_timesteps(ens_dir, model_id)
+
+            deck_stem = f"{re.sub(r'[^A-Za-z0-9_-]', '_', model_id)}_UPSCALED"
+            archive_name = f"{re.sub(r'[^A-Za-z0-9_.-]', '_', ensemble_id)}_{re.sub(r'[^A-Za-z0-9_.-]', '_', model_id)}_upscaled_{fx}x{fy}x{fz}.zip"
+
+            spool = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    out_path = Path(tmp_dir)
+                    inc_dir = out_path / "LIBRARY_OF_MODULS"
+                    inc_dir.mkdir(parents=True, exist_ok=True)
+                    for kw, arr in up_res["properties"].items():
+                        DeckParser.write_property_inc(inc_dir / f"{deck_stem}_{kw}.inc", kw, arr)
+                    write_cartesian_deck(
+                        model_dir=out_path,
+                        model_name=deck_stem,
+                        dimens=(cnx, cny, cnz),
+                        dx=dx_c,
+                        dy=dy_c,
+                        dz=dz_c,
+                        oil_density=rho_o,
+                        oil_viscosity=mu_o,
+                        initial_pressure=p_init,
+                        wells=coarse_wells,
+                        timesteps_days=t_steps,
+                        dxv=up_res.get("dxv_coarse"),
+                        dyv=up_res.get("dyv_coarse"),
+                        dzv=up_res.get("dzv_coarse"),
+                    )
+                    with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for f in sorted(out_path.rglob("*")):
+                            if f.is_file() and f.suffix.lower() in ALLOWED_TEXT_EXTS:
+                                zf.write(f, arcname=f.relative_to(out_path).as_posix())
+                spool.seek(0)
+            except Exception:
+                spool.close()
+                raise
+
+            def _stream_and_close():
+                try:
+                    while chunk := spool.read(65536):
+                        yield chunk
+                finally:
+                    spool.close()
+
+            return StreamingResponse(
+                _stream_and_close(),
+                media_type="application/zip",
+                headers={"Content-Disposition": f'attachment; filename="{archive_name}"'},
+            )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            logger.exception("Upscaled ZIP export failed: %s", exc)
+            raise HTTPException(status_code=500, detail="Ошибка при экспорте укрупнённой модели")
 
 
 # ==========================================
 # Generation Task
 # ==========================================
 
-def _stage_uploaded_deck(upload_id: str, staging_dir: Path) -> Tuple[Path, str]:
-    """Safely copies an uploaded model directory into staging_dir under _fs_lock to prevent TOCTOU races."""
+def _stage_uploaded_deck(
+    upload_id: str,
+    staging_dir: Path,
+    allow_requires_upscaling: bool = False,
+) -> Tuple[Path, str]:
+    """Safely validates metadata/grid limits and copies an uploaded model directory into staging_dir under _fs_lock."""
     _validate_id(upload_id, "upload_id")
     with _fs_lock:
         up_dir = _safe_path(UPLOADS_DIR, upload_id)
@@ -1540,6 +1711,17 @@ def _stage_uploaded_deck(upload_id: str, staging_dir: Path) -> Tuple[Path, str]:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             raise HTTPException(status_code=422, detail="Повреждённые метаданные загруженной модели")
+
+        if not allow_requires_upscaling:
+            dims = meta.get("dimens")
+            if not isinstance(dims, list) or len(dims) != 3 or min(int(x) for x in dims) <= 0:
+                raise HTTPException(status_code=422, detail="Повреждённые размеры сетки в метаданных модели")
+            if meta.get("requires_upscaling") or (int(dims[0]) * int(dims[1]) * int(dims[2]) > MAX_WEB_CELLS):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Загруженная модель превышает лимит 20 000 ячеек — сначала выполните апскейлинг.",
+                )
+
         master_rel = meta.get("master_rel_path", "")
         _safe_path(up_dir, master_rel)  # validate rel path before copy
         shutil.copytree(up_dir, staging_dir, dirs_exist_ok=True)
@@ -1651,32 +1833,12 @@ def start_generation(req: GenerateRequest, background_tasks: BackgroundTasks, re
     staged_dir: Optional[Path] = None
     source_label = "Учебный конструктор" if req.mode == "builder" else "HEAD_OF_MODEL_1.DATA"
 
+    if req.mode == "deck" and req.deck_source == "upload" and not req.upload_id:
+        raise HTTPException(status_code=400, detail="Не выбран загруженный ZIP-архив исходной модели")
+
     with _generation_lock:
         if generation_status["is_running"]:
             raise HTTPException(status_code=409, detail="Генерация уже выполняется.")
-        if req.mode == "deck" and req.deck_source == "upload":
-            if not req.upload_id:
-                raise HTTPException(status_code=400, detail="Не выбран загруженный ZIP-архив исходной модели")
-            _validate_id(req.upload_id, "upload_id")
-            with _fs_lock:
-                up_meta_file = _safe_path(UPLOADS_DIR, req.upload_id, "upload_meta.json")
-                if up_meta_file.is_file():
-                    try:
-                        up_meta = json.loads(up_meta_file.read_text(encoding="utf-8"))
-                    except (json.JSONDecodeError, OSError):
-                        up_meta = {}
-                    if up_meta.get("requires_upscaling"):
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Загруженная модель превышает лимит 20 000 ячеек — сначала выполните апскейлинг.",
-                        )
-            staged_dir = OUTPUT_DIR / f"_stage_{uuid.uuid4().hex[:8]}"
-            staged_base_path, source_label = _stage_uploaded_deck(req.upload_id, staged_dir)
-        elif req.mode == "deck" and req.deck_source in ("spe9", "spe10_model1"):
-            # Built-in benchmark path: keep staged_dir=None so finally never deletes data/benchmarks
-            staged_base_path = BUILTIN_DECKS[req.deck_source]["path"]
-            source_label = BUILTIN_DECKS[req.deck_source]["label"]
-
         generation_status["is_running"] = True
         generation_status["current_step"] = 0
         generation_status["total_steps"] = req.n_models
@@ -1684,6 +1846,16 @@ def start_generation(req: GenerateRequest, background_tasks: BackgroundTasks, re
         generation_status["message"] = "Запуск генерации..."
 
     try:
+        if req.mode == "deck" and req.deck_source == "upload":
+            staged_dir = OUTPUT_DIR / f"_stage_{uuid.uuid4().hex[:8]}"
+            staged_base_path, source_label = _stage_uploaded_deck(
+                req.upload_id, staged_dir, allow_requires_upscaling=False
+            )
+        elif req.mode == "deck" and req.deck_source in ("spe9", "spe10_model1"):
+            # Built-in benchmark path: keep staged_dir=None so finally never deletes data/benchmarks
+            staged_base_path = BUILTIN_DECKS[req.deck_source]["path"]
+            source_label = BUILTIN_DECKS[req.deck_source]["label"]
+
         background_tasks.add_task(_run_batch_task, req, ensemble_id, staged_base_path, staged_dir, source_label)
     except Exception:
         if staged_dir is not None:

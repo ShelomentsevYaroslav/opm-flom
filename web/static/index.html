@@ -12,7 +12,7 @@
     }
   </script>
   <link rel="stylesheet" href="vendor/fonts/pt-serif.css">
-  <link rel="stylesheet" href="style.css?v=9">
+  <link rel="stylesheet" href="style.css?v=10">
 </head>
 <body class="min-h-screen flex flex-col text-[13px] leading-relaxed antialiased" style="background: var(--background); color: var(--text-primary);">
 
@@ -86,7 +86,7 @@
             <div class="p-3 rounded-md border" style="background: var(--surface-panel); border-color: var(--border);">
               <div class="text-xs font-semibold" style="color: var(--text-primary);">2. Готовая модель</div>
               <p class="text-[11px] mt-1" style="color: var(--text-muted);">
-                Поддержка встроенной модели EX1 и загрузки собственного ZIP-архива (.DATA + .INC) для генерации ансамблей.
+                Встроенные эталоны EX1, SPE9 и SPE10 Model 1 (OPM Data), загрузка .ZIP-архива (.DATA + .INC) и встроенный апскейлинг.
               </p>
             </div>
             <div class="p-3 rounded-md border" style="background: var(--surface-panel); border-color: var(--border);">
@@ -447,33 +447,33 @@
 
         <!-- Top Workspace Tabs & Contextual Selectors -->
         <div class="min-h-11 shrink-0 border-b px-4 py-1.5 flex flex-wrap items-center justify-between gap-2" style="background: var(--surface-panel); border-color: var(--border);">
-          <!-- Tab Order: 3D Сетка -> 2D Срезы -> Контроль качества -> Добыча -> Текстовые файлы -->
+          <!-- Tab Order: 3D Сетка -> 2D Срезы -> Контроль качества -> Добыча -> Апскейлинг -> Текстовые файлы -->
           <div role="tablist" aria-label="Разделы рабочей области" class="flex items-center p-0.5 rounded border text-xs overflow-x-auto max-w-full" style="background: var(--tab-bg); border-color: var(--border);">
-            <button role="tab" aria-selected="true" data-tab="tab-3d" class="tab-btn segmented-tab active px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" id="tab-btn-3d" aria-controls="tab-3d" aria-selected="true" data-tab="tab-3d" class="tab-btn segmented-tab active px-3 py-1 font-medium whitespace-nowrap">
               3D Сетка
             </button>
-            <button role="tab" aria-selected="false" data-tab="tab-reservoir" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" id="tab-btn-reservoir" aria-controls="tab-reservoir" aria-selected="false" data-tab="tab-reservoir" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               2D Срезы
             </button>
-            <button role="tab" aria-selected="false" data-tab="tab-qc" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" id="tab-btn-qc" aria-controls="tab-qc" aria-selected="false" data-tab="tab-qc" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               Контроль качества
             </button>
-            <button role="tab" aria-selected="false" data-tab="tab-flow" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" id="tab-btn-flow" aria-controls="tab-flow" aria-selected="false" data-tab="tab-flow" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               Добыча
             </button>
-            <button role="tab" aria-selected="false" data-tab="tab-upscale" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" id="tab-btn-upscale" aria-controls="tab-upscale" aria-selected="false" data-tab="tab-upscale" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               Апскейлинг
             </button>
-            <button role="tab" aria-selected="false" data-tab="tab-files" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+            <button role="tab" id="tab-btn-files" aria-controls="tab-files" aria-selected="false" data-tab="tab-files" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               Текстовые файлы
             </button>
           </div>
 
           <!-- Contextual Selectors -->
           <div class="flex items-center gap-2 text-xs flex-wrap">
-            <!-- Always visible on all 5 tabs -->
+            <!-- Always visible on all tabs -->
             <div id="control-group-model" class="flex items-center gap-1.5 px-2.5 py-1 rounded border" style="background: var(--badge-bg); border-color: var(--badge-border);">
-              <span style="color: var(--text-muted);">Модель:</span>
+              <label for="active-model-select" style="color: var(--text-muted);">Модель:</label>
               <select id="active-model-select" class="bg-transparent font-mono font-medium focus:outline-none cursor-pointer" style="color: var(--text-primary);">
                 <option value="SYNTH_001">SYNTH_001</option>
               </select>
@@ -481,7 +481,7 @@
 
             <!-- Visible ONLY on 3D Сетка and 2D Срезы -->
             <div id="control-group-property" class="flex items-center gap-1.5 px-2.5 py-1 rounded border" style="background: var(--badge-bg); border-color: var(--badge-border);">
-              <span style="color: var(--text-muted);">Свойство:</span>
+              <label for="active-property" style="color: var(--text-muted);">Свойство:</label>
               <select id="active-property" class="bg-transparent font-mono font-medium focus:outline-none cursor-pointer" style="color: var(--text-primary);">
                 <option value="PORO">PORO</option>
                 <option value="PERMX">PERMX</option>
@@ -494,15 +494,15 @@
             <!-- Visible ONLY on 3D Сетка and 2D Срезы -->
             <div id="control-group-layer" class="flex items-center gap-1.5 px-2.5 py-1 rounded border" style="background: var(--badge-bg); border-color: var(--badge-border);">
               <span style="color: var(--text-muted);">Слой:</span>
-              <button id="btn-layer-prev" type="button" class="px-1 hover:opacity-70 transition-opacity" style="color: var(--text-secondary);">-</button>
+              <button id="btn-layer-prev" type="button" aria-label="Предыдущий слой" class="px-2 py-0.5 hover:opacity-70 transition-opacity" style="color: var(--text-secondary);">-</button>
               <span id="active-layer-text" class="font-mono font-medium" style="color: var(--text-primary);">1 / 10</span>
-              <button id="btn-layer-next" type="button" class="px-1 hover:opacity-70 transition-opacity" style="color: var(--text-secondary);">+</button>
+              <button id="btn-layer-next" type="button" aria-label="Следующий слой" class="px-2 py-0.5 hover:opacity-70 transition-opacity" style="color: var(--text-secondary);">+</button>
             </div>
           </div>
         </div>
 
         <!-- TAB 1 (DEFAULT): 3D Mesh -->
-        <div id="tab-3d" class="tab-content flex-1 p-4 flex flex-col min-h-[460px] lg:overflow-y-auto custom-scrollbar">
+        <div id="tab-3d" role="tabpanel" aria-labelledby="tab-btn-3d" class="tab-content flex-1 p-4 flex flex-col min-h-[460px] lg:overflow-y-auto custom-scrollbar">
           <div id="grid-3d-wrapper" class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-4 min-h-0">
             <div id="card-base-3d" class="rounded border flex flex-col overflow-hidden min-h-[380px]" style="background: var(--surface-panel); border-color: var(--border);">
               <div class="px-4 py-2.5 border-b flex justify-between items-center" style="background: var(--surface); border-color: var(--border);">
@@ -522,7 +522,7 @@
         </div>
 
         <!-- TAB 2: 2D Reservoir Maps -->
-        <div id="tab-reservoir" class="tab-content hidden flex-1 p-4 flex flex-col min-h-[460px] lg:overflow-y-auto custom-scrollbar">
+        <div id="tab-reservoir" role="tabpanel" aria-labelledby="tab-btn-reservoir" class="tab-content hidden flex-1 p-4 flex flex-col min-h-[460px] lg:overflow-y-auto custom-scrollbar">
           <div id="grid-2d-wrapper" class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-4 min-h-0">
             <div id="card-base-2d" class="rounded border flex flex-col overflow-hidden min-h-[360px]" style="background: var(--surface-panel); border-color: var(--border);">
               <div class="px-4 py-2.5 border-b flex justify-between items-center" style="background: var(--surface); border-color: var(--border);">
@@ -543,7 +543,7 @@
         </div>
 
         <!-- TAB 3: QC & Variograms -->
-        <div id="tab-qc" class="tab-content hidden flex-1 p-4 lg:overflow-y-auto custom-scrollbar flex flex-col gap-4">
+        <div id="tab-qc" role="tabpanel" aria-labelledby="tab-btn-qc" class="tab-content hidden flex-1 p-4 lg:overflow-y-auto custom-scrollbar flex flex-col gap-4">
           <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div class="p-3 rounded border" style="background: var(--surface-panel); border-color: var(--border);">
               <div class="text-[11px]" style="color: var(--text-muted);">Оценка качества (QC)</div>
@@ -576,7 +576,7 @@
         </div>
 
         <!-- TAB 4: Production Flow Curves -->
-        <div id="tab-flow" class="tab-content hidden flex-1 p-4 lg:overflow-y-auto custom-scrollbar flex flex-col gap-4">
+        <div id="tab-flow" role="tabpanel" aria-labelledby="tab-btn-flow" class="tab-content hidden flex-1 p-4 lg:overflow-y-auto custom-scrollbar flex flex-col gap-4">
           <div id="flow-params-banner" class="px-3.5 py-2 rounded border text-xs font-mono flex flex-wrap gap-4" style="background: var(--surface-panel); border-color: var(--border); color: var(--text-secondary);">
             <span>Режим расчёта: -</span>
           </div>
@@ -593,8 +593,8 @@
         </div>
 
         <!-- TAB 5: Upscaling Comparison & Export -->
-        <div id="tab-upscale" class="tab-content hidden flex-1 p-4 lg:overflow-y-auto custom-scrollbar flex flex-col gap-4">
-          <div class="p-3 rounded border flex flex-wrap items-end gap-3 text-xs" style="background: var(--surface-panel); border-color: var(--border);">
+        <div id="tab-upscale" role="tabpanel" aria-labelledby="tab-btn-upscale" class="tab-content hidden flex-1 p-4 lg:overflow-y-auto custom-scrollbar flex flex-col gap-4">
+          <div class="shrink-0 p-3 rounded border flex flex-wrap items-end gap-3 text-xs" style="background: var(--surface-panel); border-color: var(--border);">
             <div class="w-16">
               <label for="upscale-fx" class="block text-[10px] mb-1" style="color: var(--text-secondary);">Укрупн. X</label>
               <select id="upscale-fx" class="w-full rounded px-2 py-1 font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
@@ -700,7 +700,7 @@
         </div>
 
         <!-- TAB 6: Text Files -->
-        <div id="tab-files" class="tab-content hidden flex-1 flex flex-col lg:flex-row lg:overflow-hidden">
+        <div id="tab-files" role="tabpanel" aria-labelledby="tab-btn-files" class="tab-content hidden flex-1 flex flex-col lg:flex-row lg:overflow-hidden">
           <!-- File Tree Sidebar (clean, no duplicate download ZIP button) -->
           <div class="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r flex flex-col max-h-56 lg:max-h-none" style="background: var(--surface); border-color: var(--border);">
             <div class="px-3.5 py-2.5 border-b flex items-center justify-between" style="border-color: var(--border-subtle);">
@@ -761,7 +761,7 @@
           <h4 class="font-semibold mb-1" style="color: var(--text-primary);">1. Два режима работы генератора</h4>
           <ul class="list-disc pl-5 flex flex-col gap-1">
             <li><strong style="color: var(--text-primary);">Учебный конструктор:</strong> построение трёхмерной или однопластовой модели с нуля в физическом масштабе. Задаются площадь пласта и толщина в метрах, шаг сетки по горизонтали (25–200 м) и вертикали (однопластовая или 40 / 20 / 10 см), свойства нефти (вязкость, плотность, начальное давление) и типовая система расстановки скважин.</li>
-            <li><strong style="color: var(--text-primary);">Готовая модель:</strong> генерация ансамбля на основе встроенной эталонной сетки <span class="font-mono">EX1 (15×15×6)</span> либо собственного загруженного <span class="font-mono">.ZIP</span>-архива с файлами Eclipse (<span class="font-mono">.DATA</span>, <span class="font-mono">.INC</span>, <span class="font-mono">.SCH</span>).</li>
+            <li><strong style="color: var(--text-primary);">Готовая модель:</strong> генерация ансамбля на основе встроенных эталонов <span class="font-mono">EX1 (15×15×6)</span>, <span class="font-mono">SPE9 (24×25×15)</span>, <span class="font-mono">SPE10 Model 1 (100×1×20)</span> либо собственного загруженного <span class="font-mono">.ZIP</span>-архива с файлами Eclipse/tNavigator (<span class="font-mono">.DATA</span>, <span class="font-mono">.INC</span>, <span class="font-mono">.SCH</span>).</li>
           </ul>
         </section>
 
@@ -801,6 +801,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=12"></script>
+  <script src="app.js?v=13"></script>
 </body>
 </html>

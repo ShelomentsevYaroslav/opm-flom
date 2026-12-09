@@ -48,9 +48,13 @@ def _copy_deck_tree(src_dir: Path, dst_dir: Path) -> None:
             continue
         try:
             item_res = item.resolve()
+            if not item_res.is_relative_to(src_root):
+                continue
             if item_res == dst_root or item_res.is_relative_to(dst_root):
                 continue
         except ValueError:
+            continue
+        if item.name == "upload_meta.json":
             continue
         if "__MACOSX" in item.parts or any(p.startswith(".") for p in item.relative_to(src_root).parts):
             continue
@@ -64,10 +68,12 @@ def _copy_deck_tree(src_dir: Path, dst_dir: Path) -> None:
 
 
 def _locate_property_includes(master_data_path: Path, meta: Dict) -> Dict[str, Path]:
-    """Map PORO/PERMX/PERMY/PERMZ/NTG to relative include paths inside master_data_path.parent."""
+    """Map PORO/PERMX/PERMY/PERMZ/NTG to safe single-array include paths inside master_data_path.parent."""
     base_dir = master_data_path.parent.resolve()
     mapping: Dict[str, Path] = {}
+    used_files = set()
     target_kws = ("PORO", "PERMX", "PERMY", "PERMZ", "NTG")
+    geom_kws = {"COORD", "ZCORN", "DX", "DY", "DZ", "DXV", "DYV", "DZV", "TOPS", "ACTNUM", "INCLUDE"}
 
     for inc_item in meta.get("includes", []):
         if isinstance(inc_item, dict):
@@ -96,25 +102,51 @@ def _locate_property_includes(master_data_path: Path, meta: Dict) -> Dict[str, P
             continue
 
         rel_to_base = r_res.relative_to(base_dir)
-        head_text = r_res.read_text(encoding="utf-8", errors="ignore")[:524288].upper()
-        head_clean = re.sub(r"--[^\n]*", "", head_text)
-        tokens = head_clean.split()
-        has_geom = bool(re.search(r"(?m)^\s*(?:COORD|ZCORN|DX|DY|DZ|TOPS|ACTNUM)\b", head_clean))
+        if rel_to_base in used_files:
+            continue
+
+        first_token: Optional[str] = None
+        has_geom = False
+        array_headers: List[str] = []
+        expect_array_data = False
+        with r_res.open("r", encoding="utf-8", errors="ignore") as f:
+            for raw_line in f:
+                code = raw_line.split("--", 1)[0].strip().upper()
+                if not code:
+                    continue
+                parts = code.split()
+                if first_token is None:
+                    first_token = parts[0]
+                if parts[0] in geom_kws:
+                    has_geom = True
+                    break
+                if expect_array_data and re.match(r"^[0-9.*+\-/EeDd]+$", parts[0]):
+                    array_headers.append(expect_array_data_kw)
+                    expect_array_data = False
+                elif parts[0] in target_kws and len(parts) == 1:
+                    expect_array_data = True
+                    expect_array_data_kw = parts[0]
+                    continue
+                else:
+                    expect_array_data = False
+                if parts[0] in {"EQUALS", "COPY", "MULTIPLY", "ADD"} and len(parts) > 1 and parts[1] in geom_kws:
+                    has_geom = True
+                    break
+
         if has_geom:
             continue
 
-        # Only bind direct single-array files so multi-keyword array files aren't overwritten blindly
-        if tokens and tokens[0] in target_kws:
-            other_array_blocks = [
-                k for k in target_kws
-                if k != tokens[0] and re.search(rf"(?m)^\s*{k}\s*\n\s*[0-9.+-]", head_clean)
-            ]
-            if not other_array_blocks:
-                mapping[tokens[0]] = rel_to_base
-                continue
-        for kw in target_kws:
-            if kw in r_res.stem.upper() and kw not in mapping:
-                mapping[kw] = rel_to_base
+        if first_token in target_kws and len(array_headers) <= 1 and first_token not in mapping:
+            mapping[first_token] = rel_to_base
+            used_files.add(rel_to_base)
+            continue
+
+        if len(array_headers) <= 1:
+            for kw in target_kws:
+                if kw in r_res.stem.upper() and kw not in mapping and rel_to_base not in used_files:
+                    mapping[kw] = rel_to_base
+                    used_files.add(rel_to_base)
+                    break
 
     return mapping
 
@@ -124,23 +156,53 @@ def _patch_deck_for_missing_includes(
     model_id: str,
     unmapped_kws: List[str],
 ) -> str:
-    """Replace inline keyword blocks or insert INCLUDE directives under GRID for unmapped properties."""
+    """Safely replace standalone inline property blocks (ignoring comments & modifiers) or insert INCLUDEs."""
     if not unmapped_kws:
         return deck_text
 
-    updated = deck_text
-    include_snippets: List[str] = []
-    for kw in unmapped_kws:
-        rel_inc = f"LIBRARY_OF_MODULS/{model_id}_{kw}.inc"
-        # Strip inline keyword block if present inside .DATA
-        inline_pat = re.compile(rf"(?im)^\s*{re.escape(kw)}\b[^\n]*\n.*?/", re.DOTALL)
-        if inline_pat.search(updated):
-            updated = inline_pat.sub(f"INCLUDE\n  '{rel_inc}' /", updated, count=1)
-        else:
-            include_snippets.append(f"INCLUDE\n  '{rel_inc}' /")
+    target_set = {k.upper() for k in unmapped_kws}
+    replaced = set()
+    lines = deck_text.splitlines(keepends=True)
+    out_lines: List[str] = []
+    in_modifier = False
+    in_schedule = False
+    skip_until_slash = False
 
-    if include_snippets:
-        joined = "\n".join(include_snippets)
+    modifier_kws = {"EQUALS", "COPY", "MULTIPLY", "ADD", "BOX", "DENSITY", "PVTO", "PVDO", "PVTW", "ROCK", "SWOF", "SGOF", "EQUIL"}
+    stop_mod_kws = {"RUNSPEC", "GRID", "EDIT", "PROPS", "REGIONS", "SOLUTION", "SUMMARY", "SCHEDULE", "END", "ENDBOX"}
+
+    for line in lines:
+        code = line.split("--", 1)[0].strip()
+        upper = code.upper()
+        tokens = upper.split()
+
+        if skip_until_slash:
+            if "/" in code:
+                skip_until_slash = False
+            continue
+
+        if in_modifier:
+            if upper == "/" or (tokens and tokens[0] in stop_mod_kws):
+                in_modifier = False
+        elif tokens and tokens[0] == "SCHEDULE":
+            in_schedule = True
+        elif tokens and tokens[0] in modifier_kws and len(tokens) == 1:
+            in_modifier = True
+
+        if not in_modifier and not in_schedule and len(tokens) == 1 and tokens[0] in target_set and tokens[0] not in replaced:
+            kw = tokens[0]
+            rel_inc = f"LIBRARY_OF_MODULS/{model_id}_{kw}.inc"
+            out_lines.append(f"INCLUDE\n  '{rel_inc}' /\n")
+            replaced.add(kw)
+            skip_until_slash = True
+            continue
+
+        out_lines.append(line)
+
+    updated = "".join(out_lines)
+    remaining_kws = [k for k in unmapped_kws if k.upper() not in replaced]
+    if remaining_kws:
+        joined = "\n".join(f"INCLUDE\n  'LIBRARY_OF_MODULS/{model_id}_{k}.inc' /" for k in remaining_kws)
         if re.search(r"(?im)^\s*EDIT\b", updated):
             updated = re.sub(r"(?im)(^\s*EDIT\b)", f"{joined}\n\n\\1", updated, count=1)
         elif re.search(r"(?im)^\s*PROPS\b", updated):
@@ -520,7 +582,10 @@ class SyntheticDataGenerator:
                 writer.writerows(csv_rows)
 
         manifest_path = target_dir / "manifest.json"
-        manifest_path.write_text(json.dumps(ensemble_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        manifest_path.write_text(
+            json.dumps(ensemble_meta, indent=2, ensure_ascii=False, allow_nan=False),
+            encoding="utf-8",
+        )
 
         result_summary = {
             "success": True,

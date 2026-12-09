@@ -48,6 +48,13 @@ class PetrophysicsEngine:
             if np.std(p_flat) > 1e-5:
                 cov = np.cov(p_flat, log_k)
                 slope = cov[0, 1] / cov[0, 0]
+                p_std = float(np.std(p_flat))
+                k_std = float(np.std(log_k))
+                emp_r = float(cov[0, 1] / (p_std * k_std)) if (p_std > 1e-9 and k_std > 1e-9) else 0.0
+                if (not np.isfinite(slope)) or slope <= 0.5 or emp_r < 0.1:
+                    slope = 5.0
+                else:
+                    slope = float(np.clip(slope, 1.5, 15.0))
                 intercept = float(np.mean(log_k) - slope * np.mean(p_flat))
                 pred = slope * p_flat + intercept
                 residual_std = float(np.std(log_k - pred))
