@@ -55,6 +55,9 @@ class PetrophysicsEngine:
                 calib["slope"] = float(slope)
                 calib["intercept"] = float(intercept)
                 calib["residual_std"] = max(0.05, residual_std)
+            else:
+                # Center regression on uniform baseline PORO/PERMX so mean PERMX matches uploaded deck
+                calib["intercept"] = float(np.mean(log_k) - calib["slope"] * np.mean(p_flat))
 
             if permy is not None:
                 calib["anisotropy_y"] = float(np.clip(np.mean(permy / np.maximum(permx, 1e-3)), 0.1, 2.0))

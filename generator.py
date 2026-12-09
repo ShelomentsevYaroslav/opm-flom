@@ -128,7 +128,9 @@ def _patch_deck_for_missing_includes(
 
     if include_snippets:
         joined = "\n".join(include_snippets)
-        if re.search(r"(?im)^\s*PROPS\b", updated):
+        if re.search(r"(?im)^\s*EDIT\b", updated):
+            updated = re.sub(r"(?im)(^\s*EDIT\b)", f"{joined}\n\n\\1", updated, count=1)
+        elif re.search(r"(?im)^\s*PROPS\b", updated):
             updated = re.sub(r"(?im)(^\s*PROPS\b)", f"{joined}\n\n\\1", updated, count=1)
         elif re.search(r"(?im)^\s*GRID\b", updated):
             updated = re.sub(r"(?im)(^\s*GRID\b[^\n]*\n)", f"\\1\n{joined}\n", updated, count=1)

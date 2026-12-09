@@ -103,7 +103,7 @@ class GeostatisticalEngine:
 
         base_std = float(base_array.std())
         base_mean = float(base_array.mean())
-        scale_ref = base_std if base_std > 1e-5 else max(abs(base_mean), 0.05)
+        scale_ref = base_std if base_std > 1e-5 else max(abs(base_mean) * 0.20, 0.02)
 
         # Scale 3D perturbation strongly enough to create distinct geological realizations
         # across the [0.05 .. 0.60] slider range, plus slight model-level mean variation

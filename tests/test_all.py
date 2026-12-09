@@ -335,6 +335,243 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
                     self.assertTrue(st["last_result"]["success"])
                     self.assertEqual(client.get(f"/api/model-slice?ensemble_id={new_eid}&model_id=SYNTH_001&property_name=PERMX&layer_k=1").status_code, 200)
 
+    def test_tnavigator_buckley_leverett_multi_well_and_gravity(self):
+        buckley_deck = """RUNSPEC
+TITLE
+  BUCKLEY LEVERETT
+DIMENS
+  100 3 1 /
+OIL
+WATER
+METRIC
+GRID
+DX
+  20 98*10 20 20 98*10 20 20 98*10 20 /
+DY
+  300*166.3 /
+DZ
+  300*10 /
+TOPS
+  300*2000 /
+PORO
+  300*0.2 /
+PERMX
+  300*300 /
+PROPS
+PVDO
+  70 1.172 5
+  170 1.171999 5 /
+GRAVITY
+  35 1.0096 0.75 /
+SOLUTION
+EQUIL
+  2005 200 2160 0 2260 0 /
+SCHEDULE
+WELSPECS
+  'WU1_1' 'PROD' 100 3 1* 'OIL' /
+/
+COMPDAT
+  'WU1_1' 100 3 1 1 'OPEN' 1* 1* 0.16 /
+/
+WCONPROD
+  'WU1_1' 'OPEN' 'BHP' 1* 1* 1* 1* 1* 150 /
+/
+WELSPECS
+  'WU1_2' 'PROD' 100 2 1* 'OIL' /
+/
+COMPDAT
+  'WU1_2' 100 2 1 1 'OPEN' 1* 1* 0.16 /
+/
+WCONPROD
+  'WU1_2' 'OPEN' 'BHP' 1* 1* 1* 1* 1* 150 /
+/
+WELSPECS
+  'WU1_3' 'PROD' 100 1 1* 'OIL' /
+/
+COMPDAT
+  'WU1_3' 100 1 1 1 'OPEN' 1* 1* 0.16 /
+/
+WCONPROD
+  'WU1_3' 'OPEN' 'BHP' 1* 1* 1* 1* 1* 150 /
+/
+WELSPECS
+  'INJ_1' 'INJ' 1 3 1* 'WATER' /
+/
+COMPDAT
+  'INJ_1' 1 3 1 1 'OPEN' 1* 1* 0.16 /
+/
+WCONINJE
+  'INJ_1' WATER OPEN RESV 1* 333 /
+/
+WELSPECS
+  'INJ_2' 'INJ' 1 2 1* 'WATER' /
+/
+COMPDAT
+  'INJ_2' 1 2 1 1 'OPEN' 1* 1* 0.16 /
+/
+WCONINJE
+  'INJ_2' WATER OPEN RESV 1* 333 /
+/
+WELSPECS
+  'INJ_3' 'INJ' 1 1 1* 'WATER' /
+/
+COMPDAT
+  'INJ_3' 1 1 1 1 'OPEN' 1* 1* 0.16 /
+/
+WCONINJE
+  'INJ_3' WATER OPEN RESV 1* 333 /
+/
+END
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "src"
+            src_dir.mkdir()
+            deck_path = src_dir / "BUCKLEY.DATA"
+            deck_path.write_text(buckley_deck, encoding="utf-8")
+
+            loaded = DeckParser.load_reservoir_model(deck_path)
+            self.assertEqual(loaded["dimens"], (100, 3, 1))
+            self.assertEqual(loaded["properties"]["PORO"].shape, (1, 3, 100))
+            self.assertAlmostEqual(float(loaded["properties"]["PERMX"].mean()), 300.0, places=3)
+
+            parsed = parse_deck_simulation_params(deck_path)
+            self.assertAlmostEqual(parsed["dx"], 10.0, places=3)
+            self.assertAlmostEqual(parsed["dy"], 166.3, places=3)
+            self.assertAlmostEqual(parsed["dz"], 10.0, places=3)
+            self.assertAlmostEqual(parsed["oil_density"], 849.85, delta=1.0)
+            self.assertAlmostEqual(parsed["oil_viscosity"], 5.0, places=3)
+            self.assertAlmostEqual(parsed["initial_pressure"], 200.0, places=3)
+            self.assertEqual(len(parsed["wells"]), 6)
+            self.assertEqual(sum(1 for w in parsed["wells"] if w["type"] == "PROD"), 3)
+            self.assertEqual(sum(1 for w in parsed["wells"] if w["type"] == "INJ"), 3)
+
+            gen = SyntheticDataGenerator(deck_path)
+            out_dir = Path(tmp) / "out"
+            res = gen.generate_ensemble(mode="deck", n_models=2, output_dir=out_dir, run_simulation=True)
+            self.assertTrue(res["success"])
+            _, synth_poro = DeckParser.parse_include_array(
+                out_dir / "SYNTH_001" / "LIBRARY_OF_MODULS" / "SYNTH_001_PORO.inc",
+                expected_size=300,
+            )
+            self.assertGreater(float(np.std(synth_poro)), 0.003)
+            self.assertLess(float(np.std(synth_poro)), 0.06)
+            _, synth_permx = DeckParser.parse_include_array(
+                out_dir / "SYNTH_001" / "LIBRARY_OF_MODULS" / "SYNTH_001_PERMX.inc",
+                expected_size=300,
+            )
+            self.assertGreater(float(np.mean(synth_permx)), 100.0)
+            self.assertLess(float(np.mean(synth_permx)), 600.0)
+            self.assertTrue(res["models"][0]["simulation"]["completed"])
+            with np.load(res["npz_dataset"]) as npz:
+                self.assertTrue(np.isfinite(npz["fopr"]).all())
+                self.assertEqual(npz["fopr"].shape[0], 2)
+
+    def test_tnavigator_equals_copy_dxv_and_comma_wells(self):
+        horiz_deck = """RUNSPEC
+TITLE
+  HORIZONTAL WELL MODEL
+DIMENS
+  20 9 9 /
+OIL
+WATER
+GAS
+METRIC
+GRID
+DXV
+  20*30 /
+DYV
+  90 35 12 6 3 6 12 35 90 /
+DZ
+  1620*5 /
+TOPS
+  1620*2000 /
+EQUALS
+  'PORO'   0.25 /
+  'PERMX'  100 /
+  'PERMZ'  5    1 20 1 9 1 5 /
+  'PERMZ'  25   1 20 1 9 6 9 /
+/
+COPY
+  'PERMX' 'PERMY' /
+/
+EDIT
+PROPS
+GRAVITY
+  35.0 1.0096 0.75 /
+SOLUTION
+EQUIL
+  2045 300 2040 0 2020 0 /
+SCHEDULE
+WELSPECS
+  'prod    ','G       ',  6,  1,2008,'OIL' /
+/
+COMPDAT
+  'prod    ', 6, 5, 5, 5, 'OPEN', 1*, 1*, 0.1 /
+  'prod    ', 7, 5, 5, 5, 'OPEN', 1*, 1*, 0.1 /
+/
+WCONPROD
+  'prod    ','OPEN', 'BHP' 1* 1* 1* 1* 1* 150.0 /
+/
+END
+"""
+        from fastapi.testclient import TestClient
+        import web.app as webapp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "src"
+            src_dir.mkdir()
+            deck_path = src_dir / "HORIZ.DATA"
+            deck_path.write_text(horiz_deck, encoding="utf-8")
+
+            loaded = DeckParser.load_reservoir_model(deck_path)
+            self.assertEqual(loaded["dimens"], (20, 9, 9))
+            self.assertAlmostEqual(float(loaded["properties"]["PORO"].mean()), 0.25, places=6)
+            self.assertAlmostEqual(float(loaded["properties"]["PERMX"].mean()), 100.0, places=6)
+            self.assertAlmostEqual(float(loaded["properties"]["PERMY"].mean()), 100.0, places=6)
+            self.assertAlmostEqual(float(loaded["properties"]["PERMZ"][0, 0, 0]), 5.0, places=6)
+            self.assertAlmostEqual(float(loaded["properties"]["PERMZ"][8, 0, 0]), 25.0, places=6)
+
+            parsed = parse_deck_simulation_params(deck_path)
+            self.assertAlmostEqual(parsed["dx"], 30.0, places=3)
+            self.assertAlmostEqual(parsed["dy"], 12.0, places=3)
+            self.assertAlmostEqual(parsed["dz"], 5.0, places=3)
+            self.assertAlmostEqual(parsed["oil_density"], 849.85, delta=1.0)
+            self.assertEqual(len(parsed["wells"]), 1)
+            self.assertEqual(parsed["wells"][0]["name"], "prod")
+            self.assertEqual(parsed["wells"][0]["type"], "PROD")
+            self.assertAlmostEqual(parsed["wells"][0]["bhp"], 150.0, places=3)
+            self.assertEqual((parsed["wells"][0]["k1"], parsed["wells"][0]["k2"]), (4, 4))
+
+            # Generated deck must insert unmapped INCLUDE before EDIT (inside GRID section)
+            gen = SyntheticDataGenerator(deck_path)
+            out_dir = Path(tmp) / "out_horiz"
+            res = gen.generate_ensemble(mode="deck", n_models=1, output_dir=out_dir, run_simulation=True)
+            self.assertTrue(res["success"])
+            out_data = (out_dir / "SYNTH_001" / "SYNTH_001.DATA").read_text(encoding="utf-8")
+            self.assertIn("LIBRARY_OF_MODULS/SYNTH_001_PORO.inc", out_data)
+            self.assertLess(out_data.index("SYNTH_001_PORO.inc"), out_data.index("\nEDIT\n"))
+
+            # Verify upload endpoint handles EQUALS + COPY + GRAVITY + DXV ZIP cleanly
+            zip_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_buf, "w") as zf:
+                zf.writestr("HORIZ.DATA", horiz_deck)
+            tmp_out = Path(tmp) / "web_out"
+            tmp_up = tmp_out / "_uploads"
+            with patch.object(webapp, "OUTPUT_DIR", tmp_out), \
+                 patch.object(webapp, "UPLOADS_DIR", tmp_up), \
+                 patch.object(webapp, "GENERATE_COOLDOWN_SEC", 0.0):
+                webapp._rate_limit_last.clear()
+                with TestClient(webapp.app) as client:
+                    resp = client.post(
+                        "/api/upload-model",
+                        files={"file": ("horiz.zip", zip_buf.getvalue(), "application/zip")},
+                    )
+                    self.assertEqual(resp.status_code, 200)
+                    up_json = resp.json()
+                    self.assertEqual(up_json["dimens"], [20, 9, 9])
+                    self.assertEqual(up_json["n_wells"], 1)
+                    self.assertAlmostEqual(up_json["fluid"]["oil_density"], 849.85, delta=1.0)
+
     def test_run_py_env_port_validation(self):
         import run as app_run
 

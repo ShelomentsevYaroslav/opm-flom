@@ -15,6 +15,153 @@ class DeckParser:
     TARGET_PROPERTY_KEYWORDS = ("PORO", "PERMX", "PERMY", "PERMZ", "NTG")
 
     @staticmethod
+    def _tokenize_eclipse_records(block: str) -> List[List[str]]:
+        """Split an Eclipse keyword block into slash-delimited records of stripped tokens."""
+        records: List[List[str]] = []
+        cur: List[str] = []
+        for raw_tok in re.findall(r"'[^']*'|/|[^\s,/]+", block):
+            if raw_tok == "/":
+                if cur:
+                    records.append(cur)
+                    cur = []
+                else:
+                    break
+            elif raw_tok.endswith("/") and len(raw_tok) > 1:
+                inner = raw_tok[:-1].strip()
+                if inner.startswith("'") and inner.endswith("'") and len(inner) >= 2:
+                    inner = inner[1:-1].strip()
+                cur.append(inner)
+                records.append(cur)
+                cur = []
+            else:
+                tok = raw_tok
+                if tok.startswith("'") and tok.endswith("'") and len(tok) >= 2:
+                    tok = tok[1:-1].strip()
+                cur.append(tok)
+        return records
+
+    @staticmethod
+    def _expand_record_tokens(tokens: List[str], max_total: int = 16) -> List[Optional[str]]:
+        """Expand Eclipse n* default repeats inside a single record."""
+        expanded: List[Optional[str]] = []
+        for t in tokens:
+            m = re.match(r"^(\d+)\*(.*)$", t)
+            if m:
+                cnt = min(int(m.group(1)), max(0, max_total - len(expanded)))
+                val = m.group(2).strip()
+                expanded.extend([val if val != "" else None] * cnt)
+            else:
+                if len(expanded) >= max_total:
+                    break
+                expanded.append(t)
+        return expanded
+
+    @staticmethod
+    def _parse_box_bounds(
+        tokens: List[Optional[str]],
+        dimens: Tuple[int, int, int],
+    ) -> Tuple[int, int, int, int, int, int, bool]:
+        """Parse optional 1-based inclusive box bounds I1..I2, J1..J2, K1..K2."""
+        nx, ny, nz = dimens
+        limits = (nx, nx, ny, ny, nz, nz)
+        defaults = (1, nx, 1, ny, 1, nz)
+        parsed: List[int] = []
+        explicit_count = 0
+        for idx in range(6):
+            tok = tokens[idx] if idx < len(tokens) else None
+            if tok is None or tok == "":
+                parsed.append(defaults[idx])
+            else:
+                explicit_count += 1
+                val = int(float(tok))
+                parsed.append(max(1, min(limits[idx], val)))
+        i1, i2 = min(parsed[0], parsed[1]), max(parsed[0], parsed[1])
+        j1, j2 = min(parsed[2], parsed[3]), max(parsed[2], parsed[3])
+        k1, k2 = min(parsed[4], parsed[5]), max(parsed[4], parsed[5])
+        is_full_grid = (explicit_count == 0) or (i1 == 1 and i2 == nx and j1 == 1 and j2 == ny and k1 == 1 and k2 == nz)
+        return i1, i2, j1, j2, k1, k2, is_full_grid
+
+    @classmethod
+    def parse_equals_blocks(
+        cls,
+        clean_text: str,
+        dimens: Tuple[int, int, int],
+        properties: Dict[str, np.ndarray],
+        equals_initialized: set,
+    ) -> None:
+        """Populate or update TARGET_PROPERTY_KEYWORDS from Eclipse EQUALS blocks."""
+        nx, ny, nz = dimens
+        pattern = re.compile(
+            r"(?im)^\s*EQUALS\b[^\n]*\n(.*?)(?=^\s*[A-Z]{2,}[A-Z0-9_]*\b|\Z)",
+            re.DOTALL,
+        )
+        for match in pattern.finditer(clean_text):
+            for rec in cls._tokenize_eclipse_records(match.group(1)):
+                exp = cls._expand_record_tokens(rec, max_total=10)
+                if len(exp) < 2 or not exp[0] or exp[1] is None:
+                    continue
+                kw = exp[0].upper()
+                if kw not in cls.TARGET_PROPERTY_KEYWORDS:
+                    continue
+                if kw in properties and kw not in equals_initialized:
+                    continue
+                try:
+                    val = float(exp[1])
+                    i1, i2, j1, j2, k1, k2, is_full = cls._parse_box_bounds(exp[2:8], dimens)
+                except ValueError:
+                    continue
+
+                if kw not in properties:
+                    if is_full:
+                        properties[kw] = np.full((nz, ny, nx), val, dtype=np.float64)
+                    else:
+                        arr = np.zeros((nz, ny, nx), dtype=np.float64)
+                        arr[k1 - 1 : k2, j1 - 1 : j2, i1 - 1 : i2] = val
+                        properties[kw] = arr
+                    equals_initialized.add(kw)
+                else:
+                    properties[kw][k1 - 1 : k2, j1 - 1 : j2, i1 - 1 : i2] = val
+
+    @classmethod
+    def parse_copy_blocks(
+        cls,
+        clean_text: str,
+        dimens: Tuple[int, int, int],
+        properties: Dict[str, np.ndarray],
+    ) -> None:
+        """Copy full or box-scoped property arrays between keywords via Eclipse COPY blocks."""
+        pattern = re.compile(
+            r"(?im)^\s*COPY\b[^\n]*\n(.*?)(?=^\s*[A-Z]{2,}[A-Z0-9_]*\b|\Z)",
+            re.DOTALL,
+        )
+        for match in pattern.finditer(clean_text):
+            for rec in cls._tokenize_eclipse_records(match.group(1)):
+                exp = cls._expand_record_tokens(rec, max_total=10)
+                if len(exp) < 2 or not exp[0] or not exp[1]:
+                    continue
+                src = exp[0].upper()
+                dst = exp[1].upper()
+                if src not in properties or dst not in cls.TARGET_PROPERTY_KEYWORDS:
+                    continue
+                try:
+                    i1, i2, j1, j2, k1, k2, is_full = cls._parse_box_bounds(exp[2:8], dimens)
+                except ValueError:
+                    continue
+                if dst not in properties:
+                    if is_full:
+                        properties[dst] = properties[src].copy()
+                    else:
+                        arr = np.zeros_like(properties[src])
+                        arr[k1 - 1 : k2, j1 - 1 : j2, i1 - 1 : i2] = properties[src][
+                            k1 - 1 : k2, j1 - 1 : j2, i1 - 1 : i2
+                        ]
+                        properties[dst] = arr
+                else:
+                    properties[dst][k1 - 1 : k2, j1 - 1 : j2, i1 - 1 : i2] = properties[src][
+                        k1 - 1 : k2, j1 - 1 : j2, i1 - 1 : i2
+                    ]
+
+    @staticmethod
     def strip_comments(text: str) -> str:
         """Removes Eclipse comments (-- ...) from lines."""
         lines = []
@@ -214,12 +361,20 @@ class DeckParser:
             "dimens": (nx, ny, nz),
             "properties": {},
         }
+        loaded_texts: List[str] = []
 
         # 1. Scan INCLUDE files (single-keyword or multi-keyword)
         for inc_info in meta["includes"]:
             resolved = inc_info["resolved_path"]
             if not resolved or not Path(resolved).is_file():
                 continue
+            inc_clean: Optional[str] = None
+            try:
+                inc_clean = cls.strip_comments(Path(resolved).read_text(encoding="utf-8", errors="ignore"))
+                loaded_texts.append(inc_clean)
+            except Exception:
+                inc_clean = None
+
             try:
                 kw, arr = cls.parse_include_array(resolved, expected_size=total_cells)
                 if arr.size == total_cells and kw in cls.TARGET_PROPERTY_KEYWORDS:
@@ -229,19 +384,20 @@ class DeckParser:
                 pass
 
             # Multi-keyword include fallback (.GRDECL / combined .INC)
-            try:
-                inc_clean = cls.strip_comments(Path(resolved).read_text(encoding="utf-8", errors="ignore"))
-                for kw in cls.TARGET_PROPERTY_KEYWORDS:
-                    if kw not in model["properties"]:
-                        arr = cls.parse_named_array_from_text(inc_clean, kw, expected_size=total_cells)
-                        if arr is not None:
-                            model["properties"][kw] = arr.reshape((nz, ny, nx))
-            except Exception:
-                pass
+            if inc_clean is not None:
+                try:
+                    for kw in cls.TARGET_PROPERTY_KEYWORDS:
+                        if kw not in model["properties"]:
+                            arr = cls.parse_named_array_from_text(inc_clean, kw, expected_size=total_cells)
+                            if arr is not None:
+                                model["properties"][kw] = arr.reshape((nz, ny, nx))
+                except Exception:
+                    pass
 
         # 2. Inline fallback in master .DATA
+        master_clean = cls.strip_comments(Path(master_data_path).read_text(encoding="utf-8", errors="ignore"))
+        loaded_texts.append(master_clean)
         if len(model["properties"]) < len(cls.TARGET_PROPERTY_KEYWORDS):
-            master_clean = cls.strip_comments(Path(master_data_path).read_text(encoding="utf-8", errors="ignore"))
             for kw in cls.TARGET_PROPERTY_KEYWORDS:
                 if kw not in model["properties"]:
                     try:
@@ -250,6 +406,13 @@ class DeckParser:
                             model["properties"][kw] = arr.reshape((nz, ny, nx))
                     except Exception:
                         pass
+
+        # 3. EQUALS and COPY blocks across INCLUDE files and master .DATA
+        equals_initialized = set()
+        for txt in loaded_texts:
+            cls.parse_equals_blocks(txt, (nx, ny, nz), model["properties"], equals_initialized)
+        for txt in loaded_texts:
+            cls.parse_copy_blocks(txt, (nx, ny, nz), model["properties"])
 
         return model
 

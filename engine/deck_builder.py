@@ -205,14 +205,19 @@ def _expand_numeric_array(tokens: List[str], max_total: int = MAX_PARSE_EXPANDED
     return vals
 
 
-def _extract_keyword_block(clean_text: str, keyword: str) -> Optional[str]:
-    """Return text block immediately after standalone Eclipse keyword up to next keyword (>=2 chars) or EOF."""
+def _extract_all_keyword_blocks(clean_text: str, keyword: str) -> List[str]:
+    """Return all text blocks immediately after standalone Eclipse keyword up to next keyword (>=2 chars) or EOF."""
     pattern = re.compile(
         rf"(?im)^\s*{re.escape(keyword)}\b[^\n]*\n(.*?)(?=^\s*[A-Z]{{2,}}[A-Z0-9_]*\b|\Z)",
         re.DOTALL,
     )
-    m = pattern.search(clean_text)
-    return m.group(1) if m else None
+    return [m.group(1) for m in pattern.finditer(clean_text)]
+
+
+def _extract_keyword_block(clean_text: str, keyword: str) -> Optional[str]:
+    """Return text block immediately after standalone Eclipse keyword up to next keyword (>=2 chars) or EOF."""
+    blocks = _extract_all_keyword_blocks(clean_text, keyword)
+    return blocks[0] if blocks else None
 
 
 def _read_safe_deck_texts(master_data_path: Path) -> List[str]:
@@ -262,7 +267,7 @@ def _tokenize_eclipse_records(block: str) -> List[List[str]]:
     """Split an Eclipse keyword block into slash-delimited records of stripped tokens."""
     records: List[List[str]] = []
     cur: List[str] = []
-    for raw_tok in re.findall(r"'[^']*'|/|\S+", block):
+    for raw_tok in re.findall(r"'[^']*'|/|[^\s,/]+", block):
         if raw_tok == "/":
             if cur:
                 records.append(cur)
@@ -270,11 +275,17 @@ def _tokenize_eclipse_records(block: str) -> List[List[str]]:
             else:
                 break
         elif raw_tok.endswith("/") and len(raw_tok) > 1:
-            cur.append(raw_tok[:-1].strip("'"))
+            inner = raw_tok[:-1].strip()
+            if inner.startswith("'") and inner.endswith("'") and len(inner) >= 2:
+                inner = inner[1:-1].strip()
+            cur.append(inner)
             records.append(cur)
             cur = []
         else:
-            cur.append(raw_tok.strip("'"))
+            tok = raw_tok
+            if tok.startswith("'") and tok.endswith("'") and len(tok) >= 2:
+                tok = tok[1:-1].strip()
+            cur.append(tok)
     return records
 
 
@@ -302,21 +313,45 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
     combined = "\n".join(texts)
 
     dx, dy, dz = 50.0, 50.0, 5.0
-    for axis_kw, target in (("DX", "dx"), ("DY", "dy"), ("DZ", "dz")):
-        blk = _extract_keyword_block(combined, axis_kw)
-        if blk:
-            arr_str = blk.split("/")[0]
-            vals = [v for v in _expand_numeric_array(arr_str.split(), max_total=expected_cells) if v > 0]
-            if vals:
-                med = float(np.median(vals))
-                if target == "dx":
-                    dx = med
-                elif target == "dy":
-                    dy = med
-                else:
-                    dz = med
+    found_axes = set()
+    for axis_kws, target in ((("DX", "DXV"), "dx"), (("DY", "DYV"), "dy"), (("DZ", "DZV"), "dz")):
+        for axis_kw in axis_kws:
+            blk = _extract_keyword_block(combined, axis_kw)
+            if blk:
+                arr_str = blk.split("/")[0]
+                limit = max(nx, ny, nz) if axis_kw.endswith("V") else expected_cells
+                vals = [v for v in _expand_numeric_array(arr_str.split(), max_total=limit) if v > 0]
+                if vals:
+                    med = float(np.median(vals))
+                    if target == "dx":
+                        dx = med
+                    elif target == "dy":
+                        dy = med
+                    else:
+                        dz = med
+                    found_axes.add(target)
+                    break
+
+    if len(found_axes) < 3:
+        equals_axis_vals: Dict[str, List[float]] = {"DX": [], "DY": [], "DZ": []}
+        for eq_blk in _extract_all_keyword_blocks(combined, "EQUALS"):
+            for rec in _tokenize_eclipse_records(eq_blk):
+                exp = _expand_record_tokens(rec, max_total=10)
+                if len(exp) >= 2 and exp[0]:
+                    kw_u = exp[0].upper()
+                    if kw_u in equals_axis_vals:
+                        v = _parse_float_opt(exp[1])
+                        if v is not None and v > 0:
+                            equals_axis_vals[kw_u].append(v)
+        if "dx" not in found_axes and equals_axis_vals["DX"]:
+            dx = float(np.median(equals_axis_vals["DX"]))
+        if "dy" not in found_axes and equals_axis_vals["DY"]:
+            dy = float(np.median(equals_axis_vals["DY"]))
+        if "dz" not in found_axes and equals_axis_vals["DZ"]:
+            dz = float(np.median(equals_axis_vals["DZ"]))
 
     oil_density = 820.0
+    density_found = False
     density_blk = _extract_keyword_block(combined, "DENSITY")
     if density_blk:
         recs = _tokenize_eclipse_records(density_blk)
@@ -325,6 +360,19 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
             d0 = _parse_float_opt(exp[0]) if exp else None
             if d0 is not None and 400.0 <= d0 <= 1200.0:
                 oil_density = float(d0)
+                density_found = True
+
+    if not density_found:
+        gravity_blk = _extract_keyword_block(combined, "GRAVITY")
+        if gravity_blk:
+            recs = _tokenize_eclipse_records(gravity_blk)
+            if recs:
+                exp = _expand_record_tokens(recs[0], max_total=8)
+                api = _parse_float_opt(exp[0]) if exp else None
+                if api is not None and 0.0 < api <= 100.0:
+                    rho = (141.5 / (131.5 + float(api))) * 1000.0
+                    if 400.0 <= rho <= 1200.0:
+                        oil_density = float(rho)
 
     initial_pressure = 250.0
     equil_blk = _extract_keyword_block(combined, "EQUIL")
@@ -365,12 +413,11 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
     default_prod_bhp, default_inj_bhp = _default_well_bhps(initial_pressure)
 
     well_coords: Dict[str, Tuple[int, int]] = {}
-    welspecs_blk = _extract_keyword_block(combined, "WELSPECS")
-    if welspecs_blk:
+    for welspecs_blk in _extract_all_keyword_blocks(combined, "WELSPECS"):
         for rec in _tokenize_eclipse_records(welspecs_blk):
             exp = _expand_record_tokens(rec, max_total=16)
             if len(exp) >= 4 and exp[0]:
-                wname = exp[0]
+                wname = exp[0].strip()
                 wi_v = _parse_float_opt(exp[2])
                 wj_v = _parse_float_opt(exp[3])
                 if wi_v is not None and wj_v is not None:
@@ -379,12 +426,11 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
                     well_coords[wname] = (wi, wj)
 
     well_comp: Dict[str, Tuple[int, int]] = {}
-    compdat_blk = _extract_keyword_block(combined, "COMPDAT")
-    if compdat_blk:
+    for compdat_blk in _extract_all_keyword_blocks(combined, "COMPDAT"):
         for rec in _tokenize_eclipse_records(compdat_blk):
             exp = _expand_record_tokens(rec, max_total=16)
             if len(exp) >= 5 and exp[0]:
-                wname = exp[0]
+                wname = exp[0].strip()
                 k1_v = _parse_float_opt(exp[3])
                 k2_v = _parse_float_opt(exp[4])
                 if k1_v is not None and k2_v is not None:
@@ -398,12 +444,11 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
                         well_comp[wname] = (lo, hi)
 
     inj_wells: Dict[str, float] = {}
-    wconinje_blk = _extract_keyword_block(combined, "WCONINJE")
-    if wconinje_blk:
+    for wconinje_blk in _extract_all_keyword_blocks(combined, "WCONINJE"):
         for rec in _tokenize_eclipse_records(wconinje_blk):
             exp = _expand_record_tokens(rec, max_total=16)
             if exp and exp[0]:
-                wname = exp[0]
+                wname = exp[0].strip()
                 bhp = default_inj_bhp
                 if len(exp) >= 7:
                     cand = _parse_float_opt(exp[6])
@@ -413,12 +458,11 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
 
     prod_wells: Dict[str, float] = {}
     for kw in ("WCONPROD", "WCONHIST"):
-        blk = _extract_keyword_block(combined, kw)
-        if blk:
+        for blk in _extract_all_keyword_blocks(combined, kw):
             for rec in _tokenize_eclipse_records(blk):
                 exp = _expand_record_tokens(rec, max_total=16)
                 if exp and exp[0]:
-                    wname = exp[0]
+                    wname = exp[0].strip()
                     bhp = default_prod_bhp
                     if kw == "WCONPROD" and len(exp) >= 9:
                         cand = _parse_float_opt(exp[8])
