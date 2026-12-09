@@ -46,6 +46,23 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = BASE_DIR / "output"
 UPLOADS_DIR = OUTPUT_DIR / "_uploads"
 BASE_MODEL_PATH = BASE_DIR / "data" / "baseline_deck" / "HEAD_OF_MODEL_1.DATA"
+BUILTIN_DECKS = {
+    "ex1": {
+        "path": BASE_MODEL_PATH,
+        "label": "EX1 (15×15×6)",
+        "dimens": [15, 15, 6],
+    },
+    "spe9": {
+        "path": BASE_DIR / "data" / "benchmarks" / "spe9" / "SPE9.DATA",
+        "label": "SPE9 (24×25×15, OPM Data)",
+        "dimens": [24, 25, 15],
+    },
+    "spe10_model1": {
+        "path": BASE_DIR / "data" / "benchmarks" / "spe10_model1" / "SPE10_MODEL1.DATA",
+        "label": "SPE10 Model 1 (100×1×20, OPM Data)",
+        "dimens": [100, 1, 20],
+    },
+}
 
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 WINDOWS_RESERVED_STEMS = {
@@ -341,7 +358,7 @@ class GenerateRequest(BaseModel):
     well_pattern: Literal["five_spot", "inverted_five_spot", "line_drive", "peripheral"] = "five_spot"
     collector_preset: Literal["balanced", "layered", "channel", "uniform"] = "balanced"
     # Submodule 2: Ready Eclipse deck
-    deck_source: Literal["ex1", "upload"] = "ex1"
+    deck_source: Literal["ex1", "spe9", "spe10_model1", "upload"] = "ex1"
     upload_id: Optional[str] = None
     # Shared geostatistics & hydrodynamics
     n_models: int = Field(default=5, ge=1, le=MAX_MODELS_LIMIT)
@@ -384,6 +401,15 @@ def get_system_info():
             "dimens": dimens,
             "properties": props,
         },
+        "builtin_decks": [
+            {
+                "id": k,
+                "label": v["label"],
+                "dimens": v["dimens"],
+                "available": v["path"].is_file(),
+            }
+            for k, v in BUILTIN_DECKS.items()
+        ],
         "calibration": generator_instance.calibration if base_loaded else {},
     }
 
@@ -511,6 +537,8 @@ def upload_base_model(request: Request, file: UploadFile = File(...)):
             "filename": safe_label,
             "master_rel_path": master_data.relative_to(upload_dir).as_posix(),
             "dimens": [nx, ny, nz],
+            "units": sim_params["units"],
+            "has_gas": sim_params["has_gas"],
             "properties": props,
             "cell_size_m": {"dx": sim_params["dx"], "dy": sim_params["dy"], "dz": sim_params["dz"]},
             "fluid": {
@@ -1202,8 +1230,11 @@ def start_generation(req: GenerateRequest, background_tasks: BackgroundTasks, re
                     f"превышает веб-лимит {MAX_WEB_CELLS}. Увеличьте шаг ячеек или уменьшите толщину пласта."
                 ),
             )
-    elif req.deck_source == "ex1" and generator_instance.base_model is None:
-        raise HTTPException(status_code=503, detail="Built-in EX1 baseline model not available")
+    elif req.deck_source in BUILTIN_DECKS:
+        if req.deck_source == "ex1" and generator_instance.base_model is None:
+            raise HTTPException(status_code=503, detail="Built-in EX1 baseline model not available")
+        if not BUILTIN_DECKS[req.deck_source]["path"].is_file():
+            raise HTTPException(status_code=503, detail=f"Built-in {req.deck_source} deck not available")
 
     client_ip = request.client.host if request.client else "unknown"
     _check_rate_limit(f"gen:{client_ip}", cooldown_sec=GENERATE_COOLDOWN_SEC)
@@ -1221,6 +1252,10 @@ def start_generation(req: GenerateRequest, background_tasks: BackgroundTasks, re
                 raise HTTPException(status_code=400, detail="Не выбран загруженный ZIP-архив исходной модели")
             staged_dir = OUTPUT_DIR / f"_stage_{uuid.uuid4().hex[:8]}"
             staged_base_path, source_label = _stage_uploaded_deck(req.upload_id, staged_dir)
+        elif req.mode == "deck" and req.deck_source in ("spe9", "spe10_model1"):
+            # Built-in benchmark path: keep staged_dir=None so finally never deletes data/benchmarks
+            staged_base_path = BUILTIN_DECKS[req.deck_source]["path"]
+            source_label = BUILTIN_DECKS[req.deck_source]["label"]
 
         generation_status["is_running"] = True
         generation_status["current_step"] = 0

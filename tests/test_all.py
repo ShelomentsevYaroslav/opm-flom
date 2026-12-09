@@ -258,6 +258,12 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
                     self.assertEqual(sys_json["app_name"], "SynthFlowGen")
                     self.assertNotIn("opm_flow", sys_json)
                     self.assertEqual(sys_json["solver"]["engine"], "proxy")
+                    builtin_ids = {d["id"]: d for d in sys_json["builtin_decks"]}
+                    self.assertIn("ex1", builtin_ids)
+                    self.assertIn("spe9", builtin_ids)
+                    self.assertIn("spe10_model1", builtin_ids)
+                    self.assertTrue(builtin_ids["spe9"]["available"])
+                    self.assertTrue(builtin_ids["spe10_model1"]["available"])
 
                     # 3. Initial seeded demo endpoints
                     ens_list = client.get("/api/ensembles").json()
@@ -334,6 +340,17 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
                     self.assertFalse(st["is_running"])
                     self.assertTrue(st["last_result"]["success"])
                     self.assertEqual(client.get(f"/api/model-slice?ensemble_id={new_eid}&model_id=SYNTH_001&property_name=PERMX&layer_k=1").status_code, 200)
+
+                    # 8. Built-in SPE9 generation via API (must keep data/benchmarks/spe9 intact)
+                    spe9_gen = client.post(
+                        "/api/generate",
+                        json={"mode": "deck", "deck_source": "spe9", "n_models": 1},
+                    )
+                    self.assertEqual(spe9_gen.status_code, 200)
+                    spe9_st = client.get("/api/generation-status").json()
+                    self.assertFalse(spe9_st["is_running"])
+                    self.assertTrue(spe9_st["last_result"]["success"])
+                    self.assertTrue(Path("data/benchmarks/spe9/SPE9.DATA").is_file())
 
     def test_tnavigator_buckley_leverett_multi_well_and_gravity(self):
         buckley_deck = """RUNSPEC
@@ -571,6 +588,62 @@ END
                     self.assertEqual(up_json["dimens"], [20, 9, 9])
                     self.assertEqual(up_json["n_wells"], 1)
                     self.assertAlmostEqual(up_json["fluid"]["oil_density"], 849.85, delta=1.0)
+
+    def test_opm_data_spe9_and_spe10_field_units_copy_multiply(self):
+        spe9_path = Path("data/benchmarks/spe9/SPE9.DATA")
+        spe10_path = Path("data/benchmarks/spe10_model1/SPE10_MODEL1.DATA")
+        self.assertTrue(spe9_path.is_file())
+        self.assertTrue(spe10_path.is_file())
+
+        # SPE9: unquoted COPY + MULTIPLY + FIELD units
+        spe9_loaded = DeckParser.load_reservoir_model(spe9_path)
+        self.assertEqual(spe9_loaded["dimens"], (24, 25, 15))
+        for prop in ("PORO", "PERMX", "PERMY", "PERMZ"):
+            self.assertIn(prop, spe9_loaded["properties"])
+            self.assertEqual(spe9_loaded["properties"][prop].shape, (15, 25, 24))
+        self.assertTrue(np.allclose(spe9_loaded["properties"]["PERMY"], spe9_loaded["properties"]["PERMX"]))
+        self.assertTrue(np.allclose(spe9_loaded["properties"]["PERMZ"], 0.01 * spe9_loaded["properties"]["PERMX"]))
+
+        spe9_sim = parse_deck_simulation_params(spe9_path)
+        self.assertEqual(spe9_sim["units"], "FIELD")
+        self.assertTrue(spe9_sim["has_gas"])
+        self.assertAlmostEqual(spe9_sim["dx"], 91.44, delta=0.1)
+        self.assertAlmostEqual(spe9_sim["dy"], 91.44, delta=0.1)
+        self.assertAlmostEqual(spe9_sim["dz"], 5.486, delta=0.2)
+        self.assertAlmostEqual(spe9_sim["oil_density"], 720.83, delta=2.0)
+        self.assertAlmostEqual(spe9_sim["initial_pressure"], 248.21, delta=1.5)
+        self.assertEqual(len(spe9_sim["wells"]), 26)
+
+        # SPE10 Model 1: 100x1x20 FIELD deck
+        spe10_loaded = DeckParser.load_reservoir_model(spe10_path)
+        self.assertEqual(spe10_loaded["dimens"], (100, 1, 20))
+        self.assertIn("PORO", spe10_loaded["properties"])
+        self.assertIn("PERMX", spe10_loaded["properties"])
+
+        spe10_sim = parse_deck_simulation_params(spe10_path)
+        self.assertEqual(spe10_sim["units"], "FIELD")
+        self.assertAlmostEqual(spe10_sim["dx"], 7.62, delta=0.05)
+        self.assertAlmostEqual(spe10_sim["dz"], 0.762, delta=0.05)
+        self.assertEqual(len(spe10_sim["wells"]), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out9 = Path(tmp) / "out_spe9"
+            res9 = SyntheticDataGenerator(spe9_path).generate_ensemble(
+                mode="deck", n_models=1, output_dir=out9, run_simulation=True
+            )
+            self.assertTrue(res9["success"])
+            self.assertTrue((out9 / "SYNTH_001" / "SYNTH_001.DATA").is_file())
+            with np.load(res9["npz_dataset"]) as npz9:
+                self.assertTrue(np.isfinite(npz9["fopr"]).all())
+
+            out10 = Path(tmp) / "out_spe10"
+            res10 = SyntheticDataGenerator(spe10_path).generate_ensemble(
+                mode="deck", n_models=1, output_dir=out10, run_simulation=True
+            )
+            self.assertTrue(res10["success"])
+            self.assertTrue((out10 / "SYNTH_001" / "SYNTH_001.DATA").is_file())
+            with np.load(res10["npz_dataset"]) as npz10:
+                self.assertTrue(np.isfinite(npz10["fopr"]).all())
 
     def test_run_py_env_port_validation(self):
         import run as app_run

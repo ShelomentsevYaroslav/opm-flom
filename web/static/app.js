@@ -472,8 +472,9 @@ function bindEvents() {
     document.getElementById(id).addEventListener('change', updateGridCalculation);
   });
 
-  document.getElementById('deck-source-ex1').addEventListener('change', updateDeckSourceUI);
-  document.getElementById('deck-source-upload').addEventListener('change', updateDeckSourceUI);
+  document.querySelectorAll('input[name="deck_source"]').forEach((el) => {
+    el.addEventListener('change', updateDeckSourceUI);
+  });
   document.getElementById('btn-pick-zip').addEventListener('click', () => {
     document.getElementById('input-deck-zip').click();
   });
@@ -650,9 +651,22 @@ function setGenerationMode(mode) {
 }
 
 function updateDeckSourceUI() {
-  const isUpload = document.getElementById('deck-source-upload').checked;
-  state.deckSource = isUpload ? 'upload' : 'ex1';
-  document.getElementById('deck-upload-box').classList.toggle('hidden', !isUpload);
+  const checked = document.querySelector('input[name="deck_source"]:checked');
+  const src = checked ? checked.value : 'ex1';
+  state.deckSource = src;
+  document.getElementById('deck-upload-box').classList.toggle('hidden', src !== 'upload');
+  const noteEl = document.getElementById('deck-source-note');
+  if (noteEl) {
+    if (src === 'spe9') {
+      noteEl.textContent = 'OPM Data SPE9 (24×25×15): единицы FIELD→METRIC, 26 скв.; расчёт в браузере — двухфазный IMPES (нефть–вода).';
+    } else if (src === 'spe10_model1') {
+      noteEl.textContent = 'OPM Data SPE10 Model 1 (100×1×20): 2D-разрез для апскейлинга, FIELD→METRIC, 2 скважины.';
+    } else if (src === 'upload') {
+      noteEl.textContent = 'Загрузка архива Eclipse/tNavigator (.DATA + .INC/.GRDECL, FIELD и METRIC, EQUALS/COPY/MULTIPLY).';
+    } else {
+      noteEl.textContent = 'Базовая учебная модель EX1 (15×15×6, METRIC, 12 скважин).';
+    }
+  }
   updateGridCalculation();
 }
 
@@ -744,8 +758,10 @@ async function handleZipUpload(event) {
     }
     state.uploadedDeck = payload;
     const d = payload.dimens;
+    const unitTag = payload.units ? ` · ${payload.units}` : '';
+    const gasTag = payload.has_gas ? ' (3-фазн., прокси 2-фазн.)' : '';
     statusEl.textContent =
-      `Готово: ${payload.filename} | Сетка ${d[0]}×${d[1]}×${d[2]} | Скважин: ${payload.n_wells} | μ=${payload.fluid.oil_viscosity} сП`;
+      `Готово: ${payload.filename} | Сетка ${d[0]}×${d[1]}×${d[2]}${unitTag}${gasTag} | Скв.: ${payload.n_wells} | μ=${payload.fluid.oil_viscosity} сП`;
     statusEl.style.color = '#059669';
     updateGridCalculation();
   } catch (err) {

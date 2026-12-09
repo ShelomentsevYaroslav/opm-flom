@@ -287,9 +287,21 @@
               <span style="color: var(--text-primary);">Встроенная EX1 (15 × 15 × 6)</span>
             </label>
             <label class="flex items-center gap-2 cursor-pointer">
+              <input type="radio" name="deck_source" value="spe9" id="deck-source-spe9">
+              <span style="color: var(--text-primary);">SPE9 — OPM Data (24 × 25 × 15, 26 скв.)</span>
+            </label>
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input type="radio" name="deck_source" value="spe10_model1" id="deck-source-spe10">
+              <span style="color: var(--text-primary);">SPE10 Model 1 — OPM Data (100 × 1 × 20)</span>
+            </label>
+            <label class="flex items-center gap-2 cursor-pointer">
               <input type="radio" name="deck_source" value="upload" id="deck-source-upload">
               <span style="color: var(--text-primary);">Загрузить свой .ZIP архив (.DATA + .INC)</span>
             </label>
+          </div>
+
+          <div id="deck-source-note" class="px-2.5 py-1.5 rounded border text-[11px]" style="background: var(--badge-bg); border-color: var(--badge-border); color: var(--text-secondary);">
+            Базовая учебная модель EX1 (15×15×6, METRIC, 12 скважин).
           </div>
 
           <div id="deck-upload-box" class="hidden flex flex-col gap-2 p-2.5 rounded border border-dashed" style="background: var(--surface-panel); border-color: var(--border);">
@@ -647,6 +659,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=10"></script>
+  <script src="app.js?v=11"></script>
 </body>
 </html>

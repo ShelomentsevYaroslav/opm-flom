@@ -312,6 +312,21 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
     texts = _read_safe_deck_texts(master_data_path)
     combined = "\n".join(texts)
 
+    if re.search(r"(?im)^\s*METRIC\b", combined):
+        units = "METRIC"
+    elif re.search(r"(?im)^\s*LAB\b", combined):
+        units = "LAB"
+    elif re.search(r"(?im)^\s*FIELD\b", combined):
+        units = "FIELD"
+    else:
+        units = "METRIC"
+
+    has_gas = bool(re.search(r"(?im)^\s*GAS\b", combined))
+    is_field = units == "FIELD"
+    len_to_m = 0.3048 if is_field else 1.0
+    press_to_bar = 0.06894757 if is_field else 1.0
+    dens_to_kgm3 = 16.018463 if is_field else 1.0
+
     dx, dy, dz = 50.0, 50.0, 5.0
     found_axes = set()
     for axis_kws, target in ((("DX", "DXV"), "dx"), (("DY", "DYV"), "dy"), (("DZ", "DZV"), "dz")):
@@ -320,7 +335,7 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
             if blk:
                 arr_str = blk.split("/")[0]
                 limit = max(nx, ny, nz) if axis_kw.endswith("V") else expected_cells
-                vals = [v for v in _expand_numeric_array(arr_str.split(), max_total=limit) if v > 0]
+                vals = [v * len_to_m for v in _expand_numeric_array(arr_str.split(), max_total=limit) if v > 0]
                 if vals:
                     med = float(np.median(vals))
                     if target == "dx":
@@ -334,15 +349,16 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
 
     if len(found_axes) < 3:
         equals_axis_vals: Dict[str, List[float]] = {"DX": [], "DY": [], "DZ": []}
-        for eq_blk in _extract_all_keyword_blocks(combined, "EQUALS"):
-            for rec in _tokenize_eclipse_records(eq_blk):
+        for eq_m in re.finditer(r"(?im)^\s*EQUALS\b[^\n]*\n", combined):
+            eq_tail = combined[eq_m.end() : eq_m.end() + 65536]
+            for rec in DeckParser._tokenize_eclipse_records(eq_tail, stop_keywords=DeckParser.BLOCK_STOP_KEYWORDS):
                 exp = _expand_record_tokens(rec, max_total=10)
                 if len(exp) >= 2 and exp[0]:
                     kw_u = exp[0].upper()
                     if kw_u in equals_axis_vals:
                         v = _parse_float_opt(exp[1])
                         if v is not None and v > 0:
-                            equals_axis_vals[kw_u].append(v)
+                            equals_axis_vals[kw_u].append(v * len_to_m)
         if "dx" not in found_axes and equals_axis_vals["DX"]:
             dx = float(np.median(equals_axis_vals["DX"]))
         if "dy" not in found_axes and equals_axis_vals["DY"]:
@@ -358,9 +374,11 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
         if recs:
             exp = _expand_record_tokens(recs[0], max_total=8)
             d0 = _parse_float_opt(exp[0]) if exp else None
-            if d0 is not None and 400.0 <= d0 <= 1200.0:
-                oil_density = float(d0)
-                density_found = True
+            if d0 is not None:
+                d_kg = float(d0) * dens_to_kgm3
+                if 400.0 <= d_kg <= 1200.0:
+                    oil_density = d_kg
+                    density_found = True
 
     if not density_found:
         gravity_blk = _extract_keyword_block(combined, "GRAVITY")
@@ -381,8 +399,10 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
         if recs:
             exp = _expand_record_tokens(recs[0], max_total=12)
             p0 = _parse_float_opt(exp[1]) if len(exp) >= 2 else None
-            if p0 is not None and 10.0 <= p0 <= 1000.0:
-                initial_pressure = float(p0)
+            if p0 is not None:
+                p_bar = float(p0) * press_to_bar
+                if 10.0 <= p_bar <= 1000.0:
+                    initial_pressure = p_bar
 
     oil_viscosity = 2.0
     pvto_blk = _extract_keyword_block(combined, "PVTO")
@@ -452,8 +472,10 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
                 bhp = default_inj_bhp
                 if len(exp) >= 7:
                     cand = _parse_float_opt(exp[6])
-                    if cand is not None and cand > initial_pressure:
-                        bhp = cand
+                    if cand is not None:
+                        cand_bar = float(cand) * press_to_bar
+                        if cand_bar > initial_pressure:
+                            bhp = cand_bar
                 inj_wells[wname] = bhp
 
     prod_wells: Dict[str, float] = {}
@@ -466,8 +488,10 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
                     bhp = default_prod_bhp
                     if kw == "WCONPROD" and len(exp) >= 9:
                         cand = _parse_float_opt(exp[8])
-                        if cand is not None and 5.0 <= cand < initial_pressure:
-                            bhp = cand
+                        if cand is not None:
+                            cand_bar = float(cand) * press_to_bar
+                            if 5.0 <= cand_bar < initial_pressure:
+                                bhp = cand_bar
                     prod_wells[wname] = bhp
 
     wells: List[Dict] = []
@@ -497,6 +521,8 @@ def parse_deck_simulation_params(master_data_path: Path) -> Dict:
 
     return {
         "dimens": (nx, ny, nz),
+        "units": units,
+        "has_gas": has_gas,
         "dx": round(dx, 3),
         "dy": round(dy, 3),
         "dz": round(dz, 3),

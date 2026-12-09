@@ -39,11 +39,18 @@ COLLECTOR_BUILDER_DEFAULTS: Dict[str, Dict[str, float]] = {
 
 
 def _copy_deck_tree(src_dir: Path, dst_dir: Path) -> None:
-    """Safely copy regular files/directories of a deck folder without following symlinks."""
+    """Safely copy regular files/directories of a deck folder without following symlinks or self-nesting."""
     src_root = src_dir.resolve()
     dst_root = dst_dir.resolve()
-    for item in src_root.rglob("*"):
+    items = list(src_root.rglob("*"))
+    for item in items:
         if item.is_symlink():
+            continue
+        try:
+            item_res = item.resolve()
+            if item_res == dst_root or item_res.is_relative_to(dst_root):
+                continue
+        except ValueError:
             continue
         if "__MACOSX" in item.parts or any(p.startswith(".") for p in item.relative_to(src_root).parts):
             continue
@@ -89,14 +96,20 @@ def _locate_property_includes(master_data_path: Path, meta: Dict) -> Dict[str, P
             continue
 
         rel_to_base = r_res.relative_to(base_dir)
-        head_text = r_res.read_text(encoding="utf-8", errors="ignore")[:4000].upper()
+        head_text = r_res.read_text(encoding="utf-8", errors="ignore")[:524288].upper()
         head_clean = re.sub(r"--[^\n]*", "", head_text)
         tokens = head_clean.split()
-        # Only bind direct single-keyword files so multi-keyword files aren't overwritten blindly
+        has_geom = bool(re.search(r"(?m)^\s*(?:COORD|ZCORN|DX|DY|DZ|TOPS|ACTNUM)\b", head_clean))
+        if has_geom:
+            continue
+
+        # Only bind direct single-array files so multi-keyword array files aren't overwritten blindly
         if tokens and tokens[0] in target_kws:
-            # Verify no second target property keyword follows inside the same file
-            other_kws = [k for k in target_kws if k != tokens[0] and re.search(rf"(?m)^\s*{k}\b", head_clean)]
-            if not other_kws:
+            other_array_blocks = [
+                k for k in target_kws
+                if k != tokens[0] and re.search(rf"(?m)^\s*{k}\s*\n\s*[0-9.+-]", head_clean)
+            ]
+            if not other_array_blocks:
                 mapping[tokens[0]] = rel_to_base
                 continue
         for kw in target_kws:
