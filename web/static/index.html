@@ -310,7 +310,38 @@
               Выбрать .ZIP файл модели
             </button>
             <div id="upload-status-card" class="text-[11px] font-mono" style="color: var(--text-muted);">
-              Архив не выбран (до 5 МБ, до 20 000 ячеек)
+              Архив не выбран (до 5 МБ; >20 000 до 150 000 ячеек — с апскейлингом)
+            </div>
+            <div id="upload-upscale-box" class="hidden flex flex-col gap-2 pt-2 border-t text-[11px]" style="border-color: var(--border-subtle);">
+              <div class="font-semibold" style="color: var(--text-primary);">Укрупнение загруженной сетки</div>
+              <div class="grid grid-cols-3 gap-1.5">
+                <div>
+                  <label for="upload-up-fx" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">fx (по X)</label>
+                  <input id="upload-up-fx" type="number" min="1" max="8" value="2" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="upload-up-fy" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">fy (по Y)</label>
+                  <input id="upload-up-fy" type="number" min="1" max="8" value="2" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+                <div>
+                  <label for="upload-up-fz" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">fz (по Z)</label>
+                  <input id="upload-up-fz" type="number" min="1" max="8" value="2" class="w-full rounded px-2 py-1 text-xs font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                </div>
+              </div>
+              <div>
+                <label for="upload-up-method" class="block text-[10px] mb-0.5" style="color: var(--text-secondary);">Метод апскейлинга проницаемости</label>
+                <select id="upload-up-method" class="w-full rounded px-2 py-1 text-xs border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                  <option value="cardwell_parsons" selected>Кардвелл–Парсонс (арифм.-гарм.)</option>
+                  <option value="flow_based">Гидродинамический (Flow-based Дарси)</option>
+                  <option value="harmonic_arithmetic">Гармонико-арифметический (слоистый)</option>
+                  <option value="geometric">Среднее геометрическое</option>
+                  <option value="arithmetic">Среднее арифметическое (верхняя граница)</option>
+                  <option value="harmonic">Среднее гармоническое (нижняя граница)</option>
+                </select>
+              </div>
+              <button id="btn-apply-upload-upscale" type="button" class="w-full py-1.5 px-2.5 rounded border text-xs font-medium transition-colors" style="background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: var(--btn-primary-bg);">
+                Укрупнить модель
+              </button>
             </div>
           </div>
         </div>
@@ -429,6 +460,9 @@
             </button>
             <button role="tab" aria-selected="false" data-tab="tab-flow" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               Добыча
+            </button>
+            <button role="tab" aria-selected="false" data-tab="tab-upscale" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
+              Апскейлинг
             </button>
             <button role="tab" aria-selected="false" data-tab="tab-files" class="tab-btn segmented-tab px-3 py-1 font-medium whitespace-nowrap">
               Текстовые файлы
@@ -558,7 +592,114 @@
           </div>
         </div>
 
-        <!-- TAB 5: Text Files -->
+        <!-- TAB 5: Upscaling Comparison & Export -->
+        <div id="tab-upscale" class="tab-content hidden flex-1 p-4 lg:overflow-y-auto custom-scrollbar flex flex-col gap-4">
+          <div class="p-3 rounded border flex flex-wrap items-end gap-3 text-xs" style="background: var(--surface-panel); border-color: var(--border);">
+            <div class="w-16">
+              <label for="upscale-fx" class="block text-[10px] mb-1" style="color: var(--text-secondary);">Укрупн. X</label>
+              <select id="upscale-fx" class="w-full rounded px-2 py-1 font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                <option value="1">1×</option>
+                <option value="2" selected>2×</option>
+                <option value="3">3×</option>
+                <option value="4">4×</option>
+                <option value="5">5×</option>
+              </select>
+            </div>
+            <div class="w-16">
+              <label for="upscale-fy" class="block text-[10px] mb-1" style="color: var(--text-secondary);">Укрупн. Y</label>
+              <select id="upscale-fy" class="w-full rounded px-2 py-1 font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                <option value="1">1×</option>
+                <option value="2" selected>2×</option>
+                <option value="3">3×</option>
+                <option value="4">4×</option>
+                <option value="5">5×</option>
+              </select>
+            </div>
+            <div class="w-16">
+              <label for="upscale-fz" class="block text-[10px] mb-1" style="color: var(--text-secondary);">Укрупн. Z</label>
+              <select id="upscale-fz" class="w-full rounded px-2 py-1 font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                <option value="1" selected>1×</option>
+                <option value="2">2×</option>
+                <option value="3">3×</option>
+                <option value="4">4×</option>
+                <option value="5">5×</option>
+              </select>
+            </div>
+            <div class="min-w-[220px] flex-1">
+              <label for="upscale-method" class="block text-[10px] mb-1" style="color: var(--text-secondary);">Метод апскейлинга проницаемости</label>
+              <select id="upscale-method" class="w-full rounded px-2.5 py-1 border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                <option value="cardwell_parsons" selected>Кардвелл–Парсонс (арифм.-гарм.)</option>
+                <option value="flow_based">Гидродинамический (Flow-based Дарси)</option>
+                <option value="harmonic_arithmetic">Гармонико-арифметический (слоистый)</option>
+                <option value="geometric">Среднее геометрическое</option>
+                <option value="arithmetic">Среднее арифметическое (верхняя граница)</option>
+                <option value="harmonic">Среднее гармоническое (нижняя граница)</option>
+              </select>
+            </div>
+            <div class="w-28">
+              <label for="upscale-prop" class="block text-[10px] mb-1" style="color: var(--text-secondary);">Свойство</label>
+              <select id="upscale-prop" class="w-full rounded px-2 py-1 font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+                <option value="PERMX" selected>PERMX</option>
+                <option value="PORO">PORO</option>
+                <option value="PERMY">PERMY</option>
+                <option value="PERMZ">PERMZ</option>
+                <option value="NTG">NTG</option>
+              </select>
+            </div>
+            <div class="w-20">
+              <label for="upscale-layer" class="block text-[10px] mb-1" style="color: var(--text-secondary);">Слой K</label>
+              <input id="upscale-layer" type="number" min="1" max="200" value="1" class="w-full rounded px-2 py-1 font-mono border focus:outline-none" style="background: var(--input-bg); border-color: var(--border); color: var(--text-primary);">
+            </div>
+            <button id="btn-run-upscale" type="button" class="px-3.5 py-1.5 rounded border text-xs font-medium transition-colors" style="background: var(--btn-primary-bg); color: var(--btn-primary-text); border-color: var(--btn-primary-bg);">
+              Выполнить апскейлинг
+            </button>
+            <button id="btn-export-upscaled-zip" type="button" disabled class="px-3 py-1.5 rounded border text-xs font-medium transition-colors opacity-50" style="background: var(--btn-secondary-bg); border-color: var(--btn-secondary-border); color: var(--btn-secondary-text);">
+              Скачать укрупнённую (.ZIP)
+            </button>
+          </div>
+
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 shrink-0">
+            <div class="p-3 rounded border" style="background: var(--surface-panel); border-color: var(--border);">
+              <div class="text-[11px]" style="color: var(--text-muted);">Сетка (до → после)</div>
+              <div class="text-sm font-semibold font-mono mt-1" style="color: var(--text-primary);" id="upscale-kpi-grid">-</div>
+              <div class="text-[10px] font-mono mt-0.5" style="color: var(--text-muted);" id="upscale-kpi-ratio">-</div>
+            </div>
+            <div class="p-3 rounded border" style="background: var(--surface-panel); border-color: var(--border);">
+              <div class="text-[11px]" style="color: var(--text-muted);">Сохранение порового объёма</div>
+              <div class="text-sm font-semibold font-mono mt-1" style="color: var(--text-primary);" id="upscale-kpi-pv">-</div>
+              <div class="text-[10px] font-mono mt-0.5" style="color: var(--text-muted);" id="upscale-kpi-time">-</div>
+            </div>
+            <div class="p-3 rounded border" style="background: var(--surface-panel); border-color: var(--border);">
+              <div class="text-[11px]" style="color: var(--text-muted);">Среднее свойства (до → после)</div>
+              <div class="text-sm font-semibold font-mono mt-1" style="color: var(--text-primary);" id="upscale-kpi-mean">-</div>
+            </div>
+            <div class="p-3 rounded border" style="background: var(--surface-panel); border-color: var(--border);">
+              <div class="text-[11px]" style="color: var(--text-muted);">Отклонение FOPR (MAPE)</div>
+              <div class="text-sm font-semibold font-mono mt-1" style="color: var(--text-primary);" id="upscale-kpi-mape">-</div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="rounded border p-3.5 flex flex-col min-h-[290px]" style="background: var(--surface-panel); border-color: var(--border);">
+              <div class="text-xs font-medium mb-2" style="color: var(--text-primary);" id="upscale-title-fine">Исходная детальная сетка</div>
+              <div id="plot-upscale-fine" class="flex-1 w-full min-h-[245px]"></div>
+            </div>
+            <div class="rounded border p-3.5 flex flex-col min-h-[290px]" style="background: var(--surface-panel); border-color: var(--border);">
+              <div class="text-xs font-medium mb-2" style="color: var(--text-primary);" id="upscale-title-coarse">Укрупнённая сетка</div>
+              <div id="plot-upscale-coarse" class="flex-1 w-full min-h-[245px]"></div>
+            </div>
+            <div class="rounded border p-3.5 flex flex-col min-h-[270px]" style="background: var(--surface-panel); border-color: var(--border);">
+              <div class="text-xs font-medium mb-2" style="color: var(--text-primary);">Сравнение дебита нефти FOPR (до / после)</div>
+              <div id="plot-upscale-fopr" class="flex-1 w-full min-h-[225px]"></div>
+            </div>
+            <div class="rounded border p-3.5 flex flex-col min-h-[270px]" style="background: var(--surface-panel); border-color: var(--border);">
+              <div class="text-xs font-medium mb-2" style="color: var(--text-primary);">Сравнение обводнённости FWCT (до / после)</div>
+              <div id="plot-upscale-fwct" class="flex-1 w-full min-h-[225px]"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 6: Text Files -->
         <div id="tab-files" class="tab-content hidden flex-1 flex flex-col lg:flex-row lg:overflow-hidden">
           <!-- File Tree Sidebar (clean, no duplicate download ZIP button) -->
           <div class="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r flex flex-col max-h-56 lg:max-h-none" style="background: var(--surface); border-color: var(--border);">
@@ -637,6 +778,7 @@
             <li><strong style="color: var(--text-primary);">3D Сетка и 2D Срезы:</strong> интерактивный просмотр кубов <span class="font-mono">PORO, PERMX, PERMY, PERMZ, NTG</span> и расположения нагнетательных / добывающих скважин.</li>
             <li><strong style="color: var(--text-primary);">Контроль качества:</strong> вариограммы по осям (для однопластовой модели Nz=1 строятся латеральные X и Y), коэффициент корреляции <span class="font-mono">φ–lg(K)</span> и анизотропия.</li>
             <li><strong style="color: var(--text-primary);">Добыча:</strong> графики дебита нефти (<span class="font-mono">FOPR</span>) и обводнённости (<span class="font-mono">FWCT</span>) для выбранной реализации и всего ансамбля.</li>
+            <li><strong style="color: var(--text-primary);">Апскейлинг:</strong> укрупнение сетки (аналитические методы и гидродинамический flow-based Дарси), оценка сохранения порового объёма, сравнение срезов и кривых добычи до/после и экспорт готового <span class="font-mono">.ZIP</span>; также крупные загруженные <span class="font-mono">.ZIP</span> (20 000 – 150 000 ячеек) можно укрупнить перед генерацией.</li>
             <li><strong style="color: var(--text-primary);">Текстовые файлы:</strong> просмотр и копирование сгенерированных файлов <span class="font-mono">.DATA / .INC / .SCH / .CSV / .JSON</span>.</li>
           </ul>
         </section>
@@ -659,6 +801,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=11"></script>
+  <script src="app.js?v=12"></script>
 </body>
 </html>

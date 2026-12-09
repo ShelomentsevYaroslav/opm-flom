@@ -23,6 +23,7 @@ from engine.deck_io import DeckParser
 from engine.geostats import GeostatisticalEngine
 from engine.petrophysics import PetrophysicsEngine
 from engine.proxy_flow import ReservoirProxySimulator
+from engine.upscaling import ReservoirUpscaler, suggest_upscale_factors
 from engine.validator import ReservoirValidator
 from generator import SyntheticDataGenerator
 
@@ -352,6 +353,88 @@ class TestEndToEndPhysicsAndAPI(unittest.TestCase):
                     self.assertTrue(spe9_st["last_result"]["success"])
                     self.assertTrue(Path("data/benchmarks/spe9/SPE9.DATA").is_file())
 
+                    # 9. Upscale existing model across methods + export upscaled ZIP
+                    for m_name in ("cardwell_parsons", "flow_based", "geometric"):
+                        up_m = client.post(
+                            "/api/upscale-model",
+                            json={
+                                "ensemble_id": eid,
+                                "model_id": "SYNTH_001",
+                                "fx": 2,
+                                "fy": 2,
+                                "fz": 1,
+                                "method": m_name,
+                                "property_name": "PERMX",
+                                "layer_k": 1,
+                                "compare_flow": True,
+                            },
+                        )
+                        self.assertEqual(up_m.status_code, 200)
+                        um_json = up_m.json()
+                        self.assertEqual(um_json["method"], m_name)
+                        self.assertLess(um_json["metrics"]["pv_rel_error_pct"], 1e-4)
+                        self.assertIsNotNone(um_json["flow_comparison"])
+                        json.dumps(um_json, allow_nan=False)
+
+                    up_zip = client.get(
+                        f"/api/export-upscaled-zip?ensemble_id={eid}&model_id=SYNTH_001&fx=2&fy=2&fz=1&method=flow_based"
+                    )
+                    self.assertEqual(up_zip.status_code, 200)
+                    with zipfile.ZipFile(io.BytesIO(up_zip.content)) as zf:
+                        names = zf.namelist()
+                        self.assertTrue(any(n.endswith("_UPSCALED.DATA") for n in names))
+                        self.assertTrue(any(n.endswith("_PORO.inc") for n in names))
+
+                    # 10. Large ZIP workflow (25,000 cells): upload -> block generate -> upscale -> generate
+                    webapp._rate_limit_last.clear()
+                    large_buf = io.BytesIO()
+                    with zipfile.ZipFile(large_buf, "w") as zf:
+                        zf.writestr(
+                            "LARGE.DATA",
+                            "RUNSPEC\nDIMENS\n 25 25 40 /\nMETRIC\nGRID\n"
+                            "DX\n 25000*50.0 /\nDY\n 25000*50.0 /\nDZ\n 25000*2.0 /\n"
+                            "PORO\n 25000*0.21 /\nPERMX\n 25000*120.0 /\nEND\n",
+                        )
+                    lup_resp = client.post(
+                        "/api/upload-model",
+                        files={"file": ("large.zip", large_buf.getvalue(), "application/zip")},
+                    )
+                    self.assertEqual(lup_resp.status_code, 200)
+                    lup_json = lup_resp.json()
+                    self.assertTrue(lup_json["requires_upscaling"])
+                    self.assertEqual(lup_json["dimens"], [25, 25, 40])
+                    large_uid = lup_json["upload_id"]
+
+                    blocked = client.post(
+                        "/api/generate",
+                        json={"mode": "deck", "deck_source": "upload", "upload_id": large_uid, "n_models": 1},
+                    )
+                    self.assertEqual(blocked.status_code, 400)
+
+                    coarsened = client.post(
+                        "/api/upscale-upload",
+                        json={
+                            "upload_id": large_uid,
+                            "fx": 2,
+                            "fy": 2,
+                            "fz": 2,
+                            "method": "cardwell_parsons",
+                        },
+                    )
+                    self.assertEqual(coarsened.status_code, 200)
+                    c_json = coarsened.json()
+                    self.assertFalse(c_json["requires_upscaling"])
+                    self.assertEqual(c_json["dimens"], [13, 13, 20])
+
+                    gen_up = client.post(
+                        "/api/generate",
+                        json={"mode": "deck", "deck_source": "upload", "upload_id": c_json["upload_id"], "n_models": 1},
+                    )
+                    self.assertEqual(gen_up.status_code, 200)
+                    st_up = client.get("/api/generation-status").json()
+                    self.assertFalse(st_up["is_running"])
+                    self.assertTrue(st_up["last_result"]["success"])
+
     def test_tnavigator_buckley_leverett_multi_well_and_gravity(self):
         buckley_deck = """RUNSPEC
 TITLE
@@ -653,6 +736,75 @@ END
         with patch.dict(os.environ, {"PORT": "99999"}):
             with self.assertRaises(SystemExit):
                 app_run._parse_env_port()
+
+
+class TestUpscaling(unittest.TestCase):
+    def test_layered_analytical_and_flow_based_bounds(self):
+        # 2-layer system along Z: top layer 10 mD, bottom layer 1000 mD
+        perm = np.zeros((2, 4, 4), dtype=np.float64)
+        perm[0, :, :] = 10.0
+        perm[1, :, :] = 1000.0
+        poro = np.full((2, 4, 4), 0.20, dtype=np.float64)
+        props = {"PORO": poro, "PERMX": perm, "PERMY": perm, "PERMZ": perm}
+
+        k_harm = ReservoirUpscaler._upscale_block_k(perm, 2, "harmonic", 50.0, 50.0, 5.0)
+        k_arith = ReservoirUpscaler._upscale_block_k(perm, 2, "arithmetic", 50.0, 50.0, 5.0)
+        k_cp_x = ReservoirUpscaler._upscale_block_k(perm, 2, "cardwell_parsons", 50.0, 50.0, 5.0)
+        k_fb_x = ReservoirUpscaler._upscale_block_k(perm, 2, "flow_based", 50.0, 50.0, 5.0)
+        k_cp_z = ReservoirUpscaler._upscale_block_k(perm, 0, "cardwell_parsons", 50.0, 50.0, 5.0)
+        k_fb_z = ReservoirUpscaler._upscale_block_k(perm, 0, "flow_based", 50.0, 50.0, 5.0)
+
+        # Parallel to bedding -> exact arithmetic mean (505.0); perpendicular -> exact harmonic mean (~19.802)
+        self.assertAlmostEqual(k_arith, 505.0, places=3)
+        self.assertAlmostEqual(k_harm, 2.0 / (0.1 + 0.001), places=3)
+        self.assertAlmostEqual(k_cp_x, 505.0, places=3)
+        self.assertAlmostEqual(k_fb_x, 505.0, places=2)
+        self.assertAlmostEqual(k_cp_z, k_harm, places=3)
+        self.assertAlmostEqual(k_fb_z, k_harm, places=2)
+
+        # Heterogeneous 3D block obeys Wiener inequality for all methods
+        rng = np.random.default_rng(7)
+        het = rng.lognormal(mean=4.0, sigma=1.2, size=(4, 4, 4))
+        props_het = {"PORO": rng.uniform(0.1, 0.28, size=(4, 4, 4)), "PERMX": het}
+        res_h = ReservoirUpscaler.upscale_properties(props_het, (4, 4, 4), "harmonic")
+        res_a = ReservoirUpscaler.upscale_properties(props_het, (4, 4, 4), "arithmetic")
+        res_g = ReservoirUpscaler.upscale_properties(props_het, (4, 4, 4), "geometric")
+        res_cp = ReservoirUpscaler.upscale_properties(props_het, (4, 4, 4), "cardwell_parsons")
+        res_fb = ReservoirUpscaler.upscale_properties(props_het, (4, 4, 4), "flow_based")
+        kh = float(res_h["properties"]["PERMX"][0, 0, 0])
+        ka = float(res_a["properties"]["PERMX"][0, 0, 0])
+        for res_m in (res_g, res_cp, res_fb):
+            val = float(res_m["properties"]["PERMX"][0, 0, 0])
+            self.assertLessEqual(kh, val)
+            self.assertLessEqual(val, ka)
+
+    def test_non_divisible_pv_conservation_and_well_remap(self):
+        # SPE9 grid (24, 25, 15) -> (12, 13, 8)
+        rng = np.random.default_rng(11)
+        nx, ny, nz = 24, 25, 15
+        props = {
+            "PORO": rng.uniform(0.08, 0.22, size=(nz, ny, nx)),
+            "PERMX": rng.lognormal(mean=4.0, sigma=0.8, size=(nz, ny, nx)),
+            "PERMY": rng.lognormal(mean=4.0, sigma=0.8, size=(nz, ny, nx)),
+            "PERMZ": rng.lognormal(mean=2.0, sigma=0.8, size=(nz, ny, nx)),
+            "NTG": rng.uniform(0.6, 1.0, size=(nz, ny, nx)),
+        }
+        res = ReservoirUpscaler.upscale_properties(props, (2, 2, 2), "cardwell_parsons", (91.44, 91.44, 5.49))
+        self.assertEqual(res["coarse_dimens"], (12, 13, 8))
+        self.assertLess(res["metrics"]["pv_rel_error_pct"], 1e-6)
+
+        sf = suggest_upscale_factors((46, 112, 22), 20_000)
+        cnx = int(np.ceil(46 / sf[0]))
+        cny = int(np.ceil(112 / sf[1]))
+        cnz = int(np.ceil(22 / sf[2]))
+        self.assertLessEqual(cnx * cny * cnz, 20_000)
+
+        wells = [
+            {"name": "P_EDGE", "i": 23, "j": 24, "k1": 2, "k2": 14, "type": "PROD", "bhp": 150.0, "zero_based": True},
+        ]
+        remapped = ReservoirUpscaler.remap_wells(wells, (nx, ny, nz), res["partitions"])
+        self.assertEqual((remapped[0]["i"], remapped[0]["j"]), (11, 12))
+        self.assertEqual((remapped[0]["k1"], remapped[0]["k2"]), (1, 7))
 
 
 if __name__ == "__main__":

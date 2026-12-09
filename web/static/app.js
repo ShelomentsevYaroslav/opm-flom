@@ -35,6 +35,8 @@ const state = {
   activeTab: 'tab-3d',
   activeFileRelPath: null,
   isGenerating: false,
+  isUpscaling: false,
+  upscaleResult: null,
   pollTimer: null,
   pollFailures: 0,
   systemInfo: null,
@@ -48,7 +50,7 @@ function nextSignal(key) {
 }
 
 function abortTabRequests(exceptKey = null) {
-  ['mesh3d', 'slices2d', 'qc', 'flow', 'fileList', 'fileContent'].forEach((k) => {
+  ['mesh3d', 'slices2d', 'qc', 'flow', 'upscale', 'fileList', 'fileContent'].forEach((k) => {
     if (k !== exceptKey && controllers[k]) {
       controllers[k].abort();
     }
@@ -479,6 +481,9 @@ function bindEvents() {
     document.getElementById('input-deck-zip').click();
   });
   document.getElementById('input-deck-zip').addEventListener('change', handleZipUpload);
+  document.getElementById('btn-apply-upload-upscale').addEventListener('click', handleUploadUpscale);
+  document.getElementById('btn-run-upscale').addEventListener('click', runModelUpscaling);
+  document.getElementById('btn-export-upscaled-zip').addEventListener('click', exportUpscaledZip);
 
   document.getElementById('input-n-models').addEventListener('input', (e) => {
     document.getElementById('val-n-models').textContent = e.target.value;
@@ -537,6 +542,7 @@ function bindEvents() {
   });
   document.getElementById('active-model-select').addEventListener('change', (e) => {
     state.activeModel = e.target.value;
+    state.upscaleResult = null;
     resetFileViewerState();
     refreshActiveTabView();
   });
@@ -716,16 +722,18 @@ function updateGridCalculation() {
       genBtn.style.opacity = overLimit ? '0.5' : '1';
     }
   } else {
+    const isUpload = state.deckSource === 'upload';
     const isSingleUpload =
-      state.deckSource === 'upload' &&
+      isUpload &&
       state.uploadedDeck &&
       Array.isArray(state.uploadedDeck.dimens) &&
       state.uploadedDeck.dimens[2] === 1;
+    const blockedByUpscale = Boolean(isUpload && state.uploadedDeck && state.uploadedDeck.requires_upscaling);
     rzInput.disabled = Boolean(isSingleUpload);
     rzLabel.textContent = isSingleUpload ? 'Однопластовая (Nz=1)' : `${parseFloat(rzInput.value).toFixed(1)} слоёв`;
     if (!state.isGenerating) {
-      genBtn.disabled = false;
-      genBtn.style.opacity = '1';
+      genBtn.disabled = blockedByUpscale;
+      genBtn.style.opacity = blockedByUpscale ? '0.5' : '1';
     }
   }
 }
@@ -734,8 +742,10 @@ async function handleZipUpload(event) {
   const file = event.target.files?.[0];
   if (!file) return;
   const statusEl = document.getElementById('upload-status-card');
+  const upBox = document.getElementById('upload-upscale-box');
   const pickBtn = document.getElementById('btn-pick-zip');
   pickBtn.disabled = true;
+  if (upBox) upBox.classList.add('hidden');
   statusEl.textContent = `Загрузка и разбор ${file.name}...`;
   statusEl.style.color = 'var(--text-secondary)';
 
@@ -760,13 +770,29 @@ async function handleZipUpload(event) {
     const d = payload.dimens;
     const unitTag = payload.units ? ` · ${payload.units}` : '';
     const gasTag = payload.has_gas ? ' (3-фазн., прокси 2-фазн.)' : '';
-    statusEl.textContent =
-      `Готово: ${payload.filename} | Сетка ${d[0]}×${d[1]}×${d[2]}${unitTag}${gasTag} | Скв.: ${payload.n_wells} | μ=${payload.fluid.oil_viscosity} сП`;
-    statusEl.style.color = '#059669';
+    if (payload.requires_upscaling) {
+      const sf = payload.suggested_factors || [2, 2, 2];
+      const sd = payload.suggested_dimens || d;
+      const total = d[0] * d[1] * d[2];
+      statusEl.textContent =
+        `${payload.filename}: ${d[0]}×${d[1]}×${d[2]} (${total.toLocaleString('ru-RU')} яч.)${unitTag}${gasTag}. Превышен лимит ${state.maxWebCells.toLocaleString('ru-RU')} — выполните апскейлинг ниже (реком. ${sf[0]}×${sf[1]}×${sf[2]} → ${sd[0]}×${sd[1]}×${sd[2]}).`;
+      statusEl.style.color = '#d97706';
+      if (upBox) {
+        document.getElementById('upload-up-fx').value = sf[0];
+        document.getElementById('upload-up-fy').value = sf[1];
+        document.getElementById('upload-up-fz').value = sf[2];
+        upBox.classList.remove('hidden');
+      }
+    } else {
+      statusEl.textContent =
+        `Готово: ${payload.filename} | Сетка ${d[0]}×${d[1]}×${d[2]}${unitTag}${gasTag} | Скв.: ${payload.n_wells} | μ=${payload.fluid.oil_viscosity} сП`;
+      statusEl.style.color = '#059669';
+    }
     updateGridCalculation();
   } catch (err) {
     if (err.name !== 'AbortError') {
       state.uploadedDeck = null;
+      if (upBox) upBox.classList.add('hidden');
       statusEl.textContent = `Ошибка загрузки: ${err.message}`;
       statusEl.style.color = '#dc2626';
       updateGridCalculation();
@@ -774,6 +800,53 @@ async function handleZipUpload(event) {
   } finally {
     pickBtn.disabled = false;
     event.target.value = '';
+  }
+}
+
+async function handleUploadUpscale() {
+  if (!state.uploadedDeck || !state.uploadedDeck.upload_id) return;
+  const statusEl = document.getElementById('upload-status-card');
+  const upBox = document.getElementById('upload-upscale-box');
+  const btn = document.getElementById('btn-apply-upload-upscale');
+
+  const fx = Math.max(1, Math.min(8, parseInt(document.getElementById('upload-up-fx').value, 10) || 1));
+  const fy = Math.max(1, Math.min(8, parseInt(document.getElementById('upload-up-fy').value, 10) || 1));
+  const fz = Math.max(1, Math.min(8, parseInt(document.getElementById('upload-up-fz').value, 10) || 1));
+  const method = document.getElementById('upload-up-method').value;
+
+  btn.disabled = true;
+  btn.textContent = 'Укрупнение...';
+  statusEl.textContent = `Выполняется апскейлинг (${fx}×${fy}×${fz})...`;
+  statusEl.style.color = 'var(--text-secondary)';
+
+  try {
+    const payload = await fetchJson('api/upscale-upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        upload_id: state.uploadedDeck.upload_id,
+        fx,
+        fy,
+        fz,
+        method,
+      }),
+    });
+    state.uploadedDeck = payload;
+    const d = payload.dimens;
+    const info = payload.upscaled_from || {};
+    const fd = info.fine_dimens || d;
+    const pvErr = info.metrics ? info.metrics.pv_rel_error_pct : 0;
+    statusEl.textContent =
+      `Готово: ${fd[0]}×${fd[1]}×${fd[2]} → ${d[0]}×${d[1]}×${d[2]} (ΔVp=${pvErr.toFixed(3)}%, скв. ${payload.n_wells}). Можно генерировать ансамбль.`;
+    statusEl.style.color = '#059669';
+    if (upBox) upBox.classList.add('hidden');
+    updateGridCalculation();
+  } catch (err) {
+    statusEl.textContent = `Ошибка апскейлинга: ${err.message}`;
+    statusEl.style.color = '#dc2626';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Укрупнить модель';
   }
 }
 
@@ -824,6 +897,16 @@ function refreshActiveTabView() {
     renderQcDiagnostic();
   } else if (state.activeTab === 'tab-flow') {
     renderFlowCurves();
+  } else if (state.activeTab === 'tab-upscale') {
+    if (
+      state.upscaleResult &&
+      state.upscaleResult.ensemble_id === state.activeEnsemble &&
+      state.upscaleResult.model_id === state.activeModel
+    ) {
+      renderUpscaleResult(state.upscaleResult);
+    } else {
+      runModelUpscaling();
+    }
   } else if (state.activeTab === 'tab-files') {
     loadFileList();
   }
@@ -852,7 +935,8 @@ function clearWorkspaceForEmptyEnsembles() {
   const modSel = document.getElementById('active-model-select');
   modSel.innerHTML = '';
   resetFileViewerState();
-  ['plot-base-3d', 'plot-synth-3d', 'plot-base-2d', 'plot-synth-2d', 'plot-variograms', 'plot-crossplot', 'plot-flow-fopr', 'plot-flow-fwct'].forEach(safePurge);
+  ['plot-base-3d', 'plot-synth-3d', 'plot-base-2d', 'plot-synth-2d', 'plot-variograms', 'plot-crossplot', 'plot-flow-fopr', 'plot-flow-fwct', 'plot-upscale-fine', 'plot-upscale-coarse', 'plot-upscale-fopr', 'plot-upscale-fwct'].forEach(safePurge);
+  state.upscaleResult = null;
 }
 
 async function loadEnsembles() {
@@ -904,6 +988,17 @@ async function selectEnsemble(ensembleId) {
     state.maxLayers = Math.max(1, parseInt(dims[2], 10) || 1);
     if (state.layerK > state.maxLayers) state.layerK = 1;
     updateLayerLabel();
+    const upLayerInput = document.getElementById('upscale-layer');
+    if (upLayerInput) {
+      upLayerInput.max = state.maxLayers;
+      if (parseInt(upLayerInput.value, 10) > state.maxLayers) upLayerInput.value = 1;
+    }
+    state.upscaleResult = null;
+    const upExportBtn = document.getElementById('btn-export-upscaled-zip');
+    if (upExportBtn) {
+      upExportBtn.disabled = true;
+      upExportBtn.classList.add('opacity-50');
+    }
 
     const dom = details.domain_m;
     const domStr = dom ? ` | ${Math.round(dom.x)}×${Math.round(dom.y)}×${dom.z} м` : '';
@@ -1511,7 +1606,204 @@ async function renderFlowCurves() {
 }
 
 // ==========================================
-// Text Files Inspector (Tab 5)
+// Upscaling Lab (Tab 5)
+// ==========================================
+
+async function runModelUpscaling() {
+  const ensId = state.activeEnsemble;
+  const modId = state.activeModel;
+  if (!ensId || !modId || state.isUpscaling) return;
+
+  const fx = parseInt(document.getElementById('upscale-fx').value, 10) || 2;
+  const fy = parseInt(document.getElementById('upscale-fy').value, 10) || 2;
+  const fz = parseInt(document.getElementById('upscale-fz').value, 10) || 1;
+  const method = document.getElementById('upscale-method').value;
+  const propertyName = document.getElementById('upscale-prop').value;
+  const layerK = Math.max(1, Math.min(state.maxLayers || 200, parseInt(document.getElementById('upscale-layer').value, 10) || 1));
+  document.getElementById('upscale-layer').value = layerK;
+
+  const runBtn = document.getElementById('btn-run-upscale');
+  const exportBtn = document.getElementById('btn-export-upscaled-zip');
+  state.isUpscaling = true;
+  runBtn.disabled = true;
+  runBtn.textContent = 'Расчёт...';
+  const signal = nextSignal('upscale');
+
+  try {
+    const data = await fetchJson('api/upscale-model', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ensemble_id: ensId,
+        model_id: modId,
+        fx,
+        fy,
+        fz,
+        method,
+        property_name: propertyName,
+        layer_k: layerK,
+        compare_flow: true,
+      }),
+      signal,
+    });
+    state.upscaleResult = data;
+    renderUpscaleResult(data);
+    if (exportBtn) {
+      exportBtn.disabled = false;
+      exportBtn.classList.remove('opacity-50');
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      console.error('Upscaling failed', err);
+      showPlotError(['plot-upscale-fine', 'plot-upscale-coarse', 'plot-upscale-fopr', 'plot-upscale-fwct'], err.message);
+    }
+  } finally {
+    state.isUpscaling = false;
+    runBtn.disabled = false;
+    runBtn.textContent = 'Выполнить апскейлинг';
+  }
+}
+
+function renderUpscaleResult(data) {
+  const themeColors = getPlotlyColors();
+  const fd = data.fine_dimens;
+  const cd = data.coarse_dimens;
+  const m = data.metrics || {};
+
+  document.getElementById('upscale-kpi-grid').textContent =
+    `${fd[0]}×${fd[1]}×${fd[2]} → ${cd[0]}×${cd[1]}×${cd[2]}`;
+  document.getElementById('upscale-kpi-ratio').textContent =
+    `Сжатие в ${m.reduction_ratio || 1}× (${m.fine_cells || 0} → ${m.coarse_cells || 0} яч.)`;
+
+  const pvErr = m.pv_rel_error_pct ?? 0;
+  document.getElementById('upscale-kpi-pv').textContent = `ΔVp = ${pvErr.toFixed(4)}%`;
+  document.getElementById('upscale-kpi-time').textContent = `Время апскейлинга: ${m.elapsed_ms ?? 0} мс`;
+
+  const pStats = (m.property_stats || {})[data.property_name];
+  document.getElementById('upscale-kpi-mean').textContent = pStats
+    ? `${pStats.fine_mean} → ${pStats.coarse_mean}`
+    : '-';
+
+  const fc = data.flow_comparison;
+  document.getElementById('upscale-kpi-mape').textContent = fc
+    ? `${fc.fopr_mape_pct}% (FWCT Δ=${fc.fwct_mae_pct}%)`
+    : '-';
+
+  document.getElementById('upscale-title-fine').textContent =
+    `Исходная (${fd[0]}×${fd[1]}×${fd[2]}, слой K=${data.layer_k_fine}, ${data.property_name})`;
+  document.getElementById('upscale-title-coarse').textContent =
+    `Укрупнённая (${cd[0]}×${cd[1]}×${cd[2]}, слой K=${data.layer_k_coarse}, ${data.method_label})`;
+
+  const fineVals = (data.fine_slice || []).flat();
+  const coarseVals = (data.coarse_slice || []).flat();
+  const allVals = fineVals.concat(coarseVals).filter((v) => Number.isFinite(v));
+  const zMin = allVals.length ? Math.min(...allVals) : 0;
+  const zMax = allVals.length ? Math.max(...allVals) : 1;
+  const colorscale = (data.property_name === 'PORO' || data.property_name === 'NTG') ? 'Viridis' : 'YlGnBu';
+
+  const hmLayout = {
+    paper_bgcolor: themeColors.paper,
+    plot_bgcolor: themeColors.plot,
+    font: { family: themeColors.fontFamily, color: themeColors.text },
+    margin: { t: 10, b: 36, l: 42, r: 14 },
+    xaxis: { title: 'I', gridcolor: themeColors.grid, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+    yaxis: { title: 'J', gridcolor: themeColors.grid, autorange: 'reversed', tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+  };
+
+  Plotly.newPlot('plot-upscale-fine', [{
+    z: data.fine_slice,
+    type: 'heatmap',
+    colorscale,
+    zmin: zMin,
+    zmax: zMax,
+    colorbar: { thickness: 12, tickfont: { color: themeColors.muted, size: 10 } },
+  }], hmLayout, { responsive: true, displayModeBar: false });
+
+  Plotly.newPlot('plot-upscale-coarse', [{
+    z: data.coarse_slice,
+    type: 'heatmap',
+    colorscale,
+    zmin: zMin,
+    zmax: zMax,
+    colorbar: { thickness: 12, tickfont: { color: themeColors.muted, size: 10 } },
+  }], hmLayout, { responsive: true, displayModeBar: false });
+
+  if (fc) {
+    Plotly.newPlot('plot-upscale-fopr', [
+      {
+        x: fc.time_days,
+        y: fc.fine.FOPR,
+        name: 'Исходная',
+        mode: 'lines+markers',
+        line: { color: themeColors.muted, width: 2, dash: 'dash' },
+        marker: { size: 4 },
+      },
+      {
+        x: fc.time_days,
+        y: fc.coarse.FOPR,
+        name: `Укрупнённая (${data.method})`,
+        mode: 'lines+markers',
+        line: { color: '#2563eb', width: 2.5 },
+        marker: { size: 5 },
+      },
+    ], {
+      paper_bgcolor: themeColors.paper,
+      plot_bgcolor: themeColors.plot,
+      font: { family: themeColors.fontFamily, color: themeColors.text },
+      margin: { t: 40, b: 40, l: 55, r: 15 },
+      legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
+      xaxis: { title: 'Время (сутки)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+      yaxis: { title: 'FOPR (м³/сут)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+    }, { responsive: true, displayModeBar: false });
+
+    Plotly.newPlot('plot-upscale-fwct', [
+      {
+        x: fc.time_days,
+        y: fc.fine.FWCT.map((v) => v * 100),
+        name: 'Исходная',
+        mode: 'lines+markers',
+        line: { color: themeColors.muted, width: 2, dash: 'dash' },
+        marker: { size: 4 },
+      },
+      {
+        x: fc.time_days,
+        y: fc.coarse.FWCT.map((v) => v * 100),
+        name: `Укрупнённая (${data.method})`,
+        mode: 'lines+markers',
+        line: { color: '#10b981', width: 2.5 },
+        marker: { size: 5 },
+      },
+    ], {
+      paper_bgcolor: themeColors.paper,
+      plot_bgcolor: themeColors.plot,
+      font: { family: themeColors.fontFamily, color: themeColors.text },
+      margin: { t: 40, b: 40, l: 55, r: 15 },
+      legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { family: themeColors.fontFamily, color: themeColors.text, size: 10 } },
+      xaxis: { title: 'Время (сутки)', gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+      yaxis: { title: 'FWCT (%)', range: [0, 100], gridcolor: themeColors.grid, zerolinecolor: themeColors.zero, tickfont: { color: themeColors.muted, size: 10 }, titlefont: { color: themeColors.muted, size: 10 } },
+    }, { responsive: true, displayModeBar: false });
+  }
+}
+
+function exportUpscaledZip() {
+  if (!state.activeEnsemble || !state.activeModel) return;
+  const fx = document.getElementById('upscale-fx').value || '2';
+  const fy = document.getElementById('upscale-fy').value || '2';
+  const fz = document.getElementById('upscale-fz').value || '1';
+  const method = document.getElementById('upscale-method').value || 'cardwell_parsons';
+  const qs = new URLSearchParams({
+    ensemble_id: state.activeEnsemble,
+    model_id: state.activeModel,
+    fx,
+    fy,
+    fz,
+    method,
+  });
+  downloadFromApi(`api/export-upscaled-zip?${qs.toString()}`);
+}
+
+// ==========================================
+// Text Files Inspector (Tab 6)
 // ==========================================
 
 async function loadFileList() {

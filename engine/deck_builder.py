@@ -14,7 +14,7 @@ import numpy as np
 from engine.deck_io import DeckParser
 
 MAX_WEB_CELLS = 20_000
-MAX_PARSE_EXPANDED = 50_000
+MAX_PARSE_EXPANDED = 150_000
 
 
 def compute_builder_grid(
