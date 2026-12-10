@@ -902,38 +902,54 @@
 
       <div class="p-5 overflow-y-auto custom-scrollbar flex flex-col gap-4 text-xs leading-relaxed" style="color: var(--text-secondary);">
         <section>
-          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">1. Два режима работы генератора</h4>
+          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">1. Режимы работы генератора («Конструктор» и «Готовая модель»)</h4>
           <ul class="list-disc pl-5 flex flex-col gap-1">
-            <li><strong style="color: var(--text-primary);">Учебный конструктор:</strong> построение трёхмерной или однопластовой двухфазной (нефть–вода) модели в физическом масштабе. Настраиваются габариты и шаг сетки, структурная поверхность кровли (<span class="font-mono">TOPS</span>) и глубина ВНК (<span class="font-mono">EQUIL</span>), кривые ОФП (Кори / LET -> <span class="font-mono">PROPS/SWOF.INC</span>), вид петрофизической зависимости <span class="font-mono">Kпр = f(Kп)</span>, свойства нефти и схема скважин.</li>
-            <li><strong style="color: var(--text-primary);">Готовая модель:</strong> генерация ансамбля на основе встроенных эталонов <span class="font-mono">EX1 (15×15×6)</span>, <span class="font-mono">SPE9 (24×25×15)</span>, <span class="font-mono">SPE10 Model 1 (100×1×20)</span> либо собственного загруженного <span class="font-mono">.ZIP</span>-архива с файлами Eclipse/tNavigator (<span class="font-mono">.DATA</span>, <span class="font-mono">.INC</span>, <span class="font-mono">.SCH</span>).</li>
+            <li><strong style="color: var(--text-primary);">Учебный конструктор:</strong> построение трёхмерной или однопластовой (<span class="font-mono">Nz = 1</span>) двухфазной модели (нефть–вода) в физическом масштабе. Задаются площадь пласта и толщина в метрах, шаг сетки (<span class="font-mono">25–200 м</span> по X/Y и <span class="font-mono">1 слой / 40 / 20 / 10 см</span> по Z), 4 песчанистых типа осадконакопления, свойства нефти (вязкость, плотность, начальное давление) и 4 схемы расстановки скважин.</li>
+            <li><strong style="color: var(--text-primary);">Готовая модель:</strong> генерация ансамбля на основе встроенных эталонов <span class="font-mono">EX1 (15×15×6)</span>, <span class="font-mono">SPE9 (24×25×15, OPM Data)</span>, <span class="font-mono">SPE10 Model 1 (100×1×20, OPM Data)</span> либо собственного <span class="font-mono">.ZIP</span>-архива (до 5 МБ) с файлами Eclipse/tNavigator (<span class="font-mono">.DATA</span>, <span class="font-mono">.INC</span>, <span class="font-mono">.SCH</span>, <span class="font-mono">.GRDECL</span>). Поддерживаются единицы <span class="font-mono">FIELD / LAB → METRIC</span>, модификаторы <span class="font-mono">EQUALS / COPY / MULTIPLY / ADD / BOX</span>, <span class="font-mono">DXV / DYV / DZV</span>, <span class="font-mono">GRAVITY</span> и предварительный апскейлинг крупных сеток (20 000 – 150 000 ячеек).</li>
           </ul>
         </section>
 
         <section>
-          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">2. Сетка и ограничение для веб-расчётов</h4>
+          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">2. Структура кровли (TOPS) и контакт ВНК (EQUIL)</h4>
           <p>
-            Для быстрой работы 3D-визуализации и гидродинамического расчёта на сервере установлено ограничение <strong style="color: var(--text-primary);">до 20 000 активных ячеек</strong>. Если при малом шаге (например, <span class="font-mono">25×25 м</span> и <span class="font-mono">10 см</span>) число ячеек превышает лимит, индикатор предупредит вас — выберите более крупный шаг по горизонтали или уменьшите толщину пласта.
+            В конструкторе настраиваются абсолютная глубина кровли (<span class="font-mono">TOPS</span>), глубина водонефтяного контакта (<span class="font-mono">ВНК</span> для <span class="font-mono">EQUIL</span>) с автоматическим индикатором зоны (<span class="font-mono">ЧНЗ / ВНЗ</span>) и 4 формы структурной поверхности (<strong style="color: var(--text-primary);">горизонтальный пласт, антиклиналь/купол, моноклиналь, синклиналь</strong>) с задаваемой амплитудой в метрах. При рельефе выгружается <span class="font-mono">GRID/*_TOPS.inc</span>, в 3D отображаются реальные глубины <span class="font-mono">TVD</span> и полупрозрачная плоскость ВНК, а в симуляторе ячейки ниже ВНК инициализируются водой (<span class="font-mono">Sw = 1.0</span>).
           </p>
         </section>
 
         <section>
-          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">3. Вкладки рабочего пространства</h4>
+          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">3. ОФП нефть–вода (Кори / LET) и зависимость Kпр = f(Kп)</h4>
           <ul class="list-disc pl-5 flex flex-col gap-1">
-            <li><strong style="color: var(--text-primary);">3D Сетка и 2D Срезы:</strong> интерактивный просмотр кубов <span class="font-mono">PORO, PERMX, PERMY, PERMZ, NTG</span> и расположения нагнетательных / добывающих скважин.</li>
-            <li><strong style="color: var(--text-primary);">Контроль качества:</strong> вариограммы по осям (для однопластовой модели Nz=1 строятся латеральные X и Y), коэффициент корреляции <span class="font-mono">φ–lg(K)</span> и анизотропия.</li>
-            <li><strong style="color: var(--text-primary);">Добыча:</strong> графики дебита нефти (<span class="font-mono">FOPR</span>) и обводнённости (<span class="font-mono">FWCT</span>) для выбранной реализации и всего ансамбля.</li>
-            <li><strong style="color: var(--text-primary);">Апскейлинг:</strong> укрупнение сетки (аналитические методы и гидродинамический flow-based Дарси), оценка сохранения порового объёма, сравнение срезов и кривых добычи до/после и экспорт готового <span class="font-mono">.ZIP</span>; также крупные загруженные <span class="font-mono">.ZIP</span> (20 000 – 150 000 ячеек) можно укрупнить перед генерацией.</li>
-            <li><strong style="color: var(--text-primary);">Текстовые файлы:</strong> просмотр и копирование сгенерированных файлов <span class="font-mono">.DATA / .INC / .SCH / .CSV / .JSON</span>.</li>
+            <li><strong style="color: var(--text-primary);">Редактор ОФП:</strong> выбор модели <strong style="color: var(--text-primary);">Кори</strong> (<span class="font-mono">nw, no</span>) или <strong style="color: var(--text-primary);">LET</strong> (<span class="font-mono">L, E, T</span> для воды и нефти), настройка концевых точек (<span class="font-mono">Swc, Sor, Krw max, Kro max</span> при условии <span class="font-mono">Swc + Sor ≤ 0.85</span>) и живой SVG-график кривых <span class="font-mono">Krw(Sw), Kro(Sw)</span>. Таблица записывается в <span class="font-mono">PROPS/SWOF.INC</span> и сразу используется в расчёте IMPES.</li>
+            <li><strong style="color: var(--text-primary);">Зависимость Kпр = f(Kп):</strong> выбор вида связи — логарифмическая (<span class="font-mono">lg K = a·φ + b</span>), степенная (<span class="font-mono">K = a·φ^b</span>) или экспоненциальная (<span class="font-mono">K = a·exp(b·φ)</span>) с возможностью задать свои коэффициенты <span class="font-mono">a, b</span>, ползунок корреляции <span class="font-mono">R</span>, живое SVG-превью кривой с коридором разброса и наложение теоретической кривой на кросс-плот QC.</li>
           </ul>
         </section>
 
         <section>
-          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">4. Что скачивается по кнопкам</h4>
+          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">4. Вкладки рабочего пространства</h4>
           <ul class="list-disc pl-5 flex flex-col gap-1">
-            <li><strong style="color: var(--text-primary);">Скачать модель (.ZIP):</strong> архив только текущей выбранной реализации (например, <span class="font-mono">SYNTH_001.DATA</span> и рассортированные по секциям папки <span class="font-mono">GRID/</span>, <span class="font-mono">PROPS/</span>, <span class="font-mono">SOLUTION/</span>, <span class="font-mono">SUMMARY/</span>, <span class="font-mono">SCHEDULE/</span>).</li>
-            <li><strong style="color: var(--text-primary);">Скачать весь ансамбль (.ZIP):</strong> все сгенерированные модели, сводная таблица добычи <span class="font-mono">summary_production_curves.csv</span>, манифест и ML-набор <span class="font-mono">dataset_ml_features_targets.npz</span>.</li>
-            <li><strong style="color: var(--text-primary);">Скачать этот файл:</strong> загрузка одного открытого в предпросмотре текстового файла.</li>
+            <li><strong style="color: var(--text-primary);">3D Сетка и 2D Срезы:</strong> интерактивный просмотр кубов <span class="font-mono">PORO, PERMX, PERMY, PERMZ, NTG</span>, глубин <span class="font-mono">TVD</span> и плоскости ВНК в 3D, послойных 2D-карт и вертикальных разрезов <span class="font-mono">X–Z</span> (для моделей с <span class="font-mono">Ny = 1</span>, таких как <span class="font-mono">SPE10 Model 1</span>).</li>
+            <li><strong style="color: var(--text-primary);">Контроль качества:</strong> оценка QC, вариограммы по осям (для однопластовых моделей <span class="font-mono">Nz = 1</span> строятся латеральные X и Y), кросс-плот <span class="font-mono">PORO – PERMX</span> с теоретической кривой, корреляция <span class="font-mono">R</span> и анизотропия <span class="font-mono">Kz/Kx</span>.</li>
+            <li><strong style="color: var(--text-primary);">Добыча:</strong> динамический расчёт двухфазной фильтрации (3D IMPES с <span class="font-mono">ILU + BiCGSTAB</span>) — графики дебита нефти (<span class="font-mono">FOPR</span>) и обводнённости (<span class="font-mono">FWCT</span>) по ансамблю и выбранной реализации.</li>
+            <li><strong style="color: var(--text-primary);">Апскейлинг:</strong> укрупнение готовой реализации (Кардвелл–Парсонс, Flow-based Дарси, гармонико-арифметический, геометрический, арифметический и гармонический методы), проверка сохранения порового объёма, сравнение срезов и кривых добычи до/после, экспорт укрупнённой модели в <span class="font-mono">.ZIP</span>.</li>
+            <li><strong style="color: var(--text-primary);">Текстовые файлы:</strong> предпросмотр с нумерацией строк, копирование и скачивание файлов <span class="font-mono">.DATA / .INC / .SCH / .CSV / .JSON</span>.</li>
           </ul>
+        </section>
+
+        <section>
+          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">5. Структура файлов Eclipse / tNavigator и кнопки скачивания</h4>
+          <ul class="list-disc pl-5 flex flex-col gap-1">
+            <li><strong style="color: var(--text-primary);">Сортировка по секциям:</strong> все новые модели конструктора и укрупнённые экспорты раскладывают include-файлы по папкам <span class="font-mono">GRID/</span>, <span class="font-mono">PROPS/</span>, <span class="font-mono">SOLUTION/</span>, <span class="font-mono">SUMMARY/</span> и <span class="font-mono">SCHEDULE/</span> (для встроенной модели <span class="font-mono">EX1</span> сохраняется её исходная папка <span class="font-mono">LIBRARY_OF_MODULS/</span>).</li>
+            <li><strong style="color: var(--text-primary);">Скачать модель (.ZIP):</strong> архив только текущей выбранной реализации (<span class="font-mono">SYNTH_XXX.DATA</span> и все подключаемые файлы).</li>
+            <li><strong style="color: var(--text-primary);">Скачать весь ансамбль (.ZIP):</strong> все реализации ансамбля, таблица добычи <span class="font-mono">summary_production_curves.csv</span>, манифест <span class="font-mono">manifest.json</span> и ML-набор <span class="font-mono">dataset_ml_features_targets.npz</span>.</li>
+            <li><strong style="color: var(--text-primary);">Экспорт укрупнённого .ZIP / Скачать этот файл:</strong> выгрузка укрупнённой модели со вкладки «Апскейлинг» либо скачивание одного открытого файла во вкладке «Текстовые файлы».</li>
+          </ul>
+        </section>
+
+        <section>
+          <h4 class="font-semibold mb-1" style="color: var(--text-primary);">6. Ограничения веб-расчётов</h4>
+          <p>
+            Для быстрой работы без перегрузки сервера действуют лимиты: <strong style="color: var(--text-primary);">до 20 000 активных ячеек</strong> при генерации и визуализации, <strong style="color: var(--text-primary);">до 150 000 ячеек</strong> при загрузке <span class="font-mono">.ZIP</span> с обязательным предварительным апскейлингом и <strong style="color: var(--text-primary);">до 4 000 укрупнённых ячеек</strong> для метода <span class="font-mono">Flow-based</span> (Дарси).
+          </p>
         </section>
       </div>
 
