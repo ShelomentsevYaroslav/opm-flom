@@ -1612,6 +1612,98 @@ async function render3DMesh() {
 // 2D Slices Visualization (Tab 2)
 // ==========================================
 
+function isPermeabilityProp(prop) {
+  return prop === 'PERMX' || prop === 'PERMY' || prop === 'PERMZ';
+}
+
+function formatLogMdTick(val) {
+  if (val >= 10) return Math.round(val).toString();
+  if (val >= 1) return parseFloat(val.toFixed(1)).toString();
+  if (val >= 0.1) return parseFloat(val.toFixed(2)).toString();
+  return parseFloat(val.toFixed(3)).toString();
+}
+
+function buildLogHeatmapConfig(matrix, isPerm, themeColors, overrideMin = null, overrideMax = null) {
+  if (!isPerm) {
+    let zMin;
+    let zMax;
+    if (overrideMin != null && overrideMax != null && Number.isFinite(overrideMin) && Number.isFinite(overrideMax)) {
+      zMin = overrideMin;
+      zMax = overrideMax;
+    } else {
+      [zMin, zMax] = safeMinMax((matrix || []).flat());
+    }
+    return {
+      z: matrix,
+      customdata: matrix,
+      zmin: zMin,
+      zmax: zMax > zMin ? zMax : zMin + 1e-6,
+      isLog: false,
+      colorbar: { thickness: 12, len: 0.85, tickfont: { color: themeColors.muted, size: 10 } },
+    };
+  }
+
+  const logMatrix = (matrix || []).map((row) =>
+    (row || []).map((v) => Math.log10(Math.max(Number(v) || 0, 1e-3)))
+  );
+  let logMin;
+  let logMax;
+  if (overrideMin != null && overrideMax != null && Number.isFinite(overrideMin) && Number.isFinite(overrideMax)) {
+    logMin = Math.log10(Math.max(overrideMin, 1e-3));
+    logMax = Math.log10(Math.max(overrideMax, 1e-3));
+  } else {
+    [logMin, logMax] = safeMinMax(logMatrix.flat());
+  }
+  if (!Number.isFinite(logMin) || !Number.isFinite(logMax)) {
+    logMin = 0;
+    logMax = 2;
+  }
+  if (logMax - logMin < 0.05) {
+    logMin -= 0.1;
+    logMax += 0.1;
+  }
+
+  const span = logMax - logMin;
+  const mults = span < 1.4 ? [1, 2, 5] : span <= 3.5 ? [1, 3] : [1];
+  const tickvals = [];
+  const ticktext = [];
+  for (let exp = Math.floor(logMin) - 1; exp <= Math.ceil(logMax) + 1; exp += 1) {
+    for (let idx = 0; idx < mults.length; idx += 1) {
+      const val = mults[idx] * Math.pow(10, exp);
+      const lv = Math.log10(val);
+      if (lv >= logMin - 0.02 && lv <= logMax + 0.02) {
+        tickvals.push(lv);
+        ticktext.push(formatLogMdTick(val));
+      }
+    }
+  }
+  if (tickvals.length < 2) {
+    tickvals.length = 0;
+    ticktext.length = 0;
+    [logMin, (logMin + logMax) * 0.5, logMax].forEach((lv) => {
+      tickvals.push(lv);
+      ticktext.push(formatLogMdTick(Math.pow(10, lv)));
+    });
+  }
+
+  return {
+    z: logMatrix,
+    customdata: matrix,
+    zmin: logMin,
+    zmax: logMax,
+    isLog: true,
+    colorbar: {
+      thickness: 12,
+      len: 0.85,
+      tickmode: 'array',
+      tickvals,
+      ticktext,
+      tickfont: { color: themeColors.muted, size: 10 },
+      title: { text: 'мД (лог.)', font: { color: themeColors.muted, size: 10 } },
+    },
+  };
+}
+
 async function renderReservoirViews() {
   const ensId = state.activeEnsemble;
   const modId = state.activeModel;
@@ -1636,20 +1728,27 @@ async function renderReservoirViews() {
     reqs.push(fetchJson(`api/base-slice?${new URLSearchParams({ property_name: prop, layer_k: String(k) })}`, { signal }));
   }
 
+  const isPerm = isPermeabilityProp(prop);
+
   try {
     const [synthData, baseData] = await Promise.all(reqs);
 
     if (showBase && baseData) {
+      const baseHm = buildLogHeatmapConfig(baseData.data, isPerm, themeColors, baseData.min, baseData.max);
       document.getElementById('base-stats-label').textContent =
-        `min: ${baseData.min.toFixed(3)} | max: ${baseData.max.toFixed(3)}`;
+        `min: ${baseData.min.toFixed(3)} | max: ${baseData.max.toFixed(3)}${isPerm ? ' | шкала: log' : ''}`;
       Plotly.newPlot('plot-base-2d', [
         {
-          z: baseData.data,
+          z: baseHm.z,
+          customdata: baseHm.customdata,
           type: 'heatmap',
           colorscale: themeColors.colorscale,
-          zmin: baseData.min,
-          zmax: baseData.max,
-          colorbar: { thickness: 12, len: 0.85, tickfont: { color: themeColors.muted, size: 10 } },
+          zmin: baseHm.zmin,
+          zmax: baseHm.zmax,
+          colorbar: baseHm.colorbar,
+          hovertemplate: isPerm
+            ? 'I:%{x} J:%{y}<br>Значение: %{customdata:.2f} мД<extra></extra>'
+            : 'I:%{x} J:%{y}<br>Значение: %{z:.4f}<extra></extra>',
         },
       ], {
         paper_bgcolor: themeColors.paper,
@@ -1670,23 +1769,32 @@ async function renderReservoirViews() {
       ? Array.from({ length: synthData.nz }, (_, kIdx) => kIdx + 1)
       : Array.from({ length: synthData.ny }, (_, j) => (j + 0.5) * dy);
 
+    const logSuffix = isPerm ? ' | шкала: log' : '';
     document.getElementById('synth-stats-label').textContent = isXz
-      ? `Разрез X–Z (J=1, слои 1..${synthData.nz}) | min: ${synthData.min.toFixed(3)} | max: ${synthData.max.toFixed(3)}`
-      : `Слой ${synthData.layer_k}/${synthData.nz} | min: ${synthData.min.toFixed(3)} | max: ${synthData.max.toFixed(3)}`;
+      ? `Разрез X–Z (J=1, слои 1..${synthData.nz}) | min: ${synthData.min.toFixed(3)} | max: ${synthData.max.toFixed(3)}${logSuffix}`
+      : `Слой ${synthData.layer_k}/${synthData.nz} | min: ${synthData.min.toFixed(3)} | max: ${synthData.max.toFixed(3)}${logSuffix}`;
+
+    const synthHm = buildLogHeatmapConfig(synthData.data, isPerm, themeColors, synthData.min, synthData.max);
+    const hoverTpl = isPerm
+      ? (isXz
+        ? 'X:%{x:.0f}м Слой K:%{y}<br>Значение: %{customdata:.2f} мД<extra></extra>'
+        : 'X:%{x:.0f}м Y:%{y:.0f}м<br>Значение: %{customdata:.2f} мД<extra></extra>')
+      : (isXz
+        ? 'X:%{x:.0f}м Слой K:%{y}<br>Значение: %{z:.4f}<extra></extra>'
+        : 'X:%{x:.0f}м Y:%{y:.0f}м<br>Значение: %{z:.4f}<extra></extra>');
 
     const traces = [
       {
         x: xMeters,
         y: yVals,
-        z: synthData.data,
+        z: synthHm.z,
+        customdata: synthHm.customdata,
         type: 'heatmap',
         colorscale: themeColors.colorscale,
-        zmin: synthData.min,
-        zmax: synthData.max > synthData.min ? synthData.max : synthData.min + 1e-6,
-        colorbar: { thickness: 12, len: 0.85, tickfont: { color: themeColors.muted, size: 10 } },
-        hovertemplate: isXz
-          ? 'X:%{x:.0f}м Слой K:%{y}<br>Значение: %{z:.4f}<extra></extra>'
-          : 'X:%{x:.0f}м Y:%{y:.0f}м<br>Значение: %{z:.4f}<extra></extra>',
+        zmin: synthHm.zmin,
+        zmax: synthHm.zmax,
+        colorbar: synthHm.colorbar,
+        hovertemplate: hoverTpl,
       },
     ];
 
@@ -2150,7 +2258,13 @@ function renderUpscaleResult(data) {
   const allVals = fineVals.concat(coarseVals).filter((v) => Number.isFinite(v));
   const [zMin, zMaxRaw] = safeMinMax(allVals);
   const zMax = zMaxRaw > zMin ? zMaxRaw : zMin + 1e-6;
+  const isPerm = isPermeabilityProp(data.property_name);
   const colorscale = (data.property_name === 'PORO' || data.property_name === 'NTG') ? 'Viridis' : 'YlGnBu';
+  const fineHm = buildLogHeatmapConfig(data.fine_slice, isPerm, themeColors, zMin, zMax);
+  const coarseHm = buildLogHeatmapConfig(data.coarse_slice, isPerm, themeColors, zMin, zMax);
+  const upHover = isPerm
+    ? (isXz ? 'I:%{x} K:%{y}<br>Значение: %{customdata:.2f} мД<extra></extra>' : 'I:%{x} J:%{y}<br>Значение: %{customdata:.2f} мД<extra></extra>')
+    : (isXz ? 'I:%{x} K:%{y}<br>Значение: %{z:.4f}<extra></extra>' : 'I:%{x} J:%{y}<br>Значение: %{z:.4f}<extra></extra>');
 
   const makeHmLayout = () => ({
     paper_bgcolor: themeColors.paper,
@@ -2162,21 +2276,25 @@ function renderUpscaleResult(data) {
   });
 
   Plotly.newPlot('plot-upscale-fine', [{
-    z: data.fine_slice,
+    z: fineHm.z,
+    customdata: fineHm.customdata,
     type: 'heatmap',
     colorscale,
-    zmin: zMin,
-    zmax: zMax,
-    colorbar: { thickness: 12, tickfont: { color: themeColors.muted, size: 10 } },
+    zmin: fineHm.zmin,
+    zmax: fineHm.zmax,
+    colorbar: fineHm.colorbar,
+    hovertemplate: upHover,
   }], makeHmLayout(), { responsive: true, displayModeBar: false });
 
   Plotly.newPlot('plot-upscale-coarse', [{
-    z: data.coarse_slice,
+    z: coarseHm.z,
+    customdata: coarseHm.customdata,
     type: 'heatmap',
     colorscale,
-    zmin: zMin,
-    zmax: zMax,
-    colorbar: { thickness: 12, tickfont: { color: themeColors.muted, size: 10 } },
+    zmin: coarseHm.zmin,
+    zmax: coarseHm.zmax,
+    colorbar: coarseHm.colorbar,
+    hovertemplate: upHover,
   }], makeHmLayout(), { responsive: true, displayModeBar: false });
 
   if (fc) {
